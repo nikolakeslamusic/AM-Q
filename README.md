@@ -1,0 +1,45 @@
+# AMK EQ
+
+A free, open-source EQ plugin (VST3 / AU) with a clean digital mode and three analog console modes.
+
+> **Honest disclaimer:** this plugin was entirely "vibe coded" with AI. I'm an audio engineer, not a programmer — I just wanted to try out an idea for a *Transient EQ* (an EQ that can treat the attack and the sustain of a sound separately). In my own opinion it didn't turn out as well as I hoped. If you can do better, please do — all the code is here. I will **not** be updating or supporting this project. Fork it, change it, improve it.
+
+## Features
+- 24-band parametric EQ: Bell, Low/High Shelf, Low/High Cut, Notch, Band Pass, Tilt Shelf, slopes 6–96 dB/oct for every shape
+- Zero Latency and Linear Phase modes, dynamic EQ per band (threshold / range, draggable range arrow), mid/side and L/R per band
+- **Analog EQ** with three console models — *British E*, *Class A 73*, *Abbey 12345* — each with its own saturation (fitted to black-box harmonic measurements) and its own look
+- Preamp drive/mix that behaves like a console input gain
+- **T/S Split** (optional, off by default): place bands on the transient or the sustain part of the signal
+- Spectrum analyzer (pre/post), A/B, undo/redo
+
+The control layout is inspired by FabFilter Pro-Q 4 so Pro-Q users can work from muscle memory. AMK EQ is **not** affiliated with or endorsed by FabFilter. All product names and trademarks mentioned belong to their respective owners; the console models are only named after the *style* of sound they aim for.
+
+## Download
+See **[Releases](../../releases)**:
+- macOS (Apple Silicon + Intel): `AMK EQ 1.0 macOS Installer.pkg` — VST3 + AU
+- Windows (x64): `AMK-EQ-1.0.0-Windows-Setup.exe` — VST3 (built automatically by GitHub Actions)
+
+### macOS: "unidentified developer"
+The installer is not signed with an Apple Developer ID. Right-click the `.pkg` → **Open** → **Open**. If macOS still blocks it: System Settings → Privacy & Security → **Open Anyway**.
+
+### Windows: SmartScreen
+The `.exe` is not code-signed. Click **More info** → **Run anyway**.
+
+## Building from source
+Requirements: CMake ≥ 3.22, a C++17 compiler, [JUCE](https://github.com/juce-framework/JUCE) (9.x) cloned into `ThirdParty.nosync/JUCE`.
+
+```bash
+git clone --depth 1 https://github.com/juce-framework/JUCE.git ThirdParty.nosync/JUCE
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+```
+On macOS, `build.command` does everything (downloads CMake + JUCE, builds a universal binary, installs, makes the `.pkg`).
+On Windows, GitHub Actions builds the VST3 and the Inno Setup installer (`win-installer/AMKEQ.iss`) on every push.
+
+## Known issues
+- No AAX (Pro Tools) version.
+- The T/S split is a simple real-time detector; on dense material the separation is far from perfect.
+- Unsigned binaries (see above).
+
+## License
+AGPL-3.0 (required by JUCE's open-source license). See `LICENSE`.

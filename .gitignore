@@ -1,0 +1,19 @@
+# build output / downloaded tools
+*.nosync/
+build/
+*.vst3/
+*.component/
+Installer/
+win-installer/Output/
+# local logs and markers
+build_log.txt
+build_status.txt
+auval_log.txt
+rtk_status.txt
+sys_plugins.txt
+gh_log.txt
+.rtk_done*
+.sys_removed
+.gh_done
+CLAUDE.md
+.DS_Store

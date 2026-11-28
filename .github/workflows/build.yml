@@ -1,0 +1,48 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get JUCE
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 9.0.6 https://github.com/juce-framework/JUCE.git ThirdParty.nosync/JUCE \
+            || git clone --depth 1 https://github.com/juce-framework/JUCE.git ThirdParty.nosync/JUCE
+
+      - name: Configure
+        run: cmake -B build -A x64
+
+      - name: Build (VST3, Release)
+        run: cmake --build build --config Release --parallel
+
+      - name: Make installer (.exe)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc win-installer\AMKEQ.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AMK-EQ-Windows-Installer
+          path: win-installer/Output/*.exe
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" win-installer/Output/*.exe --clobber
