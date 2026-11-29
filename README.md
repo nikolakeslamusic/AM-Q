@@ -18,8 +18,8 @@ The control layout is inspired by FabFilter Pro-Q 4 so Pro-Q users can work from
 
 ## Download
 See **[Releases](../../releases)**:
-- macOS (Apple Silicon + Intel): `AM-Q 1.0.1 macOS Installer.pkg` — VST3 + AU
-- Windows (x64): `AM-Q-1.0.1-Windows-Setup.exe` — VST3 (built automatically by GitHub Actions)
+- macOS (Apple Silicon + Intel): `AM-Q 1.0.2 macOS Installer.pkg` — VST3 + AU
+- Windows (x64): `AM-Q-1.0.2-Windows-Setup.exe` — VST3 (built automatically by GitHub Actions)
 
 ### macOS: "unidentified developer"
 The installer is not signed with an Apple Developer ID. Right-click the `.pkg` → **Open** → **Open**. If macOS still blocks it: System Settings → Privacy & Security → **Open Anyway**.

@@ -1,6 +1,6 @@
 ; AM-Q - Windows installer (Inno Setup). Built by GitHub Actions (.github/workflows/build.yml).
 #define AppName "AM-Q"
-#define AppVersion "1.0.1"
+#define AppVersion "1.0.2"
 
 [Setup]
 AppId={{8C1A3E52-4B7D-4E8F-9A61-3C5D7E9F1A2B}

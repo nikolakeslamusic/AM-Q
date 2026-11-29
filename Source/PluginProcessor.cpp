@@ -133,7 +133,10 @@ void StructQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
     setLatencySamples (lastMode == 1 ? lpEngine.getLatencySamples() : 0);
 }
 
-void StructQAudioProcessor::releaseResources() {}
+void StructQAudioProcessor::releaseResources()
+{
+    resetDSP();
+}
 
 bool StructQAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
@@ -261,6 +264,10 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     float* L = buffer.getWritePointer (0);
     float* R = numIn > 1 ? buffer.getWritePointer (1) : nullptr;
 
+    // safety watchdog (input level before processing)
+    float inPeak = buffer.getMagnitude (0, 0, n);
+    if (R != nullptr) inPeak = juce::jmax (inPeak, buffer.getMagnitude (1, 0, n));
+
     for (int off = 0; off < n; off += chunkCap)
     {
         const int len = juce::jmin (chunkCap, n - off);
@@ -274,6 +281,44 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         }
         processChunk (L + off, r, scL != nullptr ? scL + off : nullptr, scR != nullptr ? scR + off : nullptr, len);
     }
+
+    // ---- safety: the plugin must never make sound on its own ----
+    // 1) any NaN/Inf in the output -> silence the block and reset every DSP state
+    // 2) input silent for > 2 s but output still not silent -> something is self-sustaining: reset
+    float outPeak = 0.0f;
+    bool bad = false;
+    for (int c = 0; c < juce::jmin (2, numOut); ++c)
+    {
+        const float* d = buffer.getReadPointer (c);
+        for (int i = 0; i < n; ++i)
+        {
+            const float v = d[i];
+            if (! std::isfinite (v)) { bad = true; break; }
+            outPeak = juce::jmax (outPeak, std::abs (v));
+        }
+    }
+    silentInSamples = inPeak < 1.0e-7f ? silentInSamples + n : 0;
+    if (bad || (silentInSamples > (juce::int64) (fs * 2.0) && outPeak > 1.0e-6f))
+    {
+        resetDSP();
+        for (int c = 0; c < numOut; ++c)
+            buffer.clear (c, 0, n);
+    }
+}
+
+void StructQAudioProcessor::resetDSP()
+{
+    for (auto& b : bands) b.reset();
+    lpEngine.reset();
+    splitter.reset();
+    drive.reset();
+    eqColour.reset();
+}
+
+void StructQAudioProcessor::reset()
+{
+    resetDSP();
+    silentInSamples = 0;
 }
 
 void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, const float* scR, int n) noexcept

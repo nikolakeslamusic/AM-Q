@@ -11,6 +11,23 @@ echo "RUNNING" > "$STATUS"
 fail() { echo "FAILED: $1"; echo "FAILED: $1" > "$STATUS"; exit 1; }
 
 
+
+# X) Istege bagli: Newfangled Saturate dosyalarini Cop Kutusu'na tasi (marker: .do_cleanup) - build yapmaz
+if [ -f "$ROOT/.do_cleanup" ]; then
+  CL="$ROOT/cleanup_log.txt"; : > "$CL"
+  LIST=$(find "/Library/Audio/Plug-Ins" "/Library/Application Support/Avid/Audio/Plug-Ins" "$HOME/Library/Audio/Plug-Ins" \
+          -maxdepth 2 \( -iname "Saturate.*" -o -iname "*Newfangled*Saturate*" \) -prune 2>/dev/null)
+  echo "BULUNANLAR:" >> "$CL"; echo "$LIST" >> "$CL"
+  if [ -n "$LIST" ]; then
+    CMD=""
+    while IFS= read -r f; do CMD="$CMD mv \\\"$f\\\" \\\"$HOME/.Trash/\\\";"; done <<< "$LIST"
+    osascript -e "do shell script \"$CMD true\" with administrator privileges" >> "$CL" 2>&1 && echo "COPE_TASINDI" >> "$CL"
+  fi
+  rm -f "$ROOT/.do_cleanup"
+  echo "CLEANUP_END" >> "$CL"
+  exit 0
+fi
+
 # 0b) Tek seferlik: installer'in /Library'ye koydugu eski kopyalari sil (yonetici sifresi sorar)
 if [ ! -f "$ROOT/.sys_removed" ]; then
   osascript -e 'do shell script "rm -rf \"/Library/Audio/Plug-Ins/VST3/AMK EQ.vst3\" \"/Library/Audio/Plug-Ins/Components/AMK EQ.component\"; pkgutil --forget com.nkaudio.amkeq.vst3; pkgutil --forget com.nkaudio.amkeq.au; true" with administrator privileges' \
@@ -126,9 +143,9 @@ for k in vst3 au; do
   pkgbuild --analyze --root "$W/$k" "$W/$k.plist" >/dev/null
   plutil -replace 0.BundleIsRelocatable -bool NO "$W/$k.plist"
 done
-pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amq.vst3 --version 1.0.1 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
-pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amq.au --version 1.0.1 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
-productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AM-Q 1.0.1 macOS Installer.pkg" || fail "productbuild"
+pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amq.vst3 --version 1.0.2 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
+pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amq.au --version 1.0.2 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
+productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AM-Q 1.0.2 macOS Installer.pkg" || fail "productbuild"
 rm -rf "$W"
 fi
 
@@ -202,6 +219,23 @@ if [ ! -f "$ROOT/.gh_done3" ] && [ ! -f "$ROOT/.hold_publish" ]; then
     --notes "Renamed from AMK EQ to AM-Q. New header (logo, tagline, version, current mode plate). macOS installer (VST3 + AU, universal) attached; the Windows installer (.exe) is built by GitHub Actions and attached automatically in a few minutes. Installing 1.0.1 removes the old 'AMK EQ' plugin files." >> "$GHLOG" 2>&1 && \
   touch "$ROOT/.gh_done3"
   echo "GH3_END https://github.com/$LOGIN/AM-Q" >> "$GHLOG"
+fi
+
+
+# 11) Tek seferlik: v1.0.2 GitHub'a yayinla
+if [ ! -f "$ROOT/.gh_done4" ]; then
+  export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  GHLOG="$ROOT/gh_log4.txt"; : > "$GHLOG"
+  cd "$ROOT"
+  mkdir -p .github/workflows && cp ci/github-build.yml .github/workflows/build.yml
+  git add -A >> "$GHLOG" 2>&1
+  git commit -q -m "AM-Q 1.0.2: safety watchdog (NaN/Inf guard, reset on stop), dynamic range arrow, undo fixes, level-matched analog colour" >> "$GHLOG" 2>&1
+  LOGIN=$(gh api user -q .login)
+  git push origin main >> "$GHLOG" 2>&1 && \
+  gh release create v1.0.2 "$ROOT/Installer/AM-Q 1.0.2 macOS Installer.pkg" --repo "$LOGIN/AM-Q" --title "AM-Q 1.0.2" \
+    --notes "Safety: output NaN/Inf guard, DSP state reset on host stop/reset, self-sustaining output watchdog, tail length reported. Dynamic EQ: Pro-Q style draggable range arrow. Undo: wheel/knob moves are one step per control. Analog EQ colour level-matched at every input level; DC blocker at 2 Hz. macOS installer (VST3 + AU, universal) attached; the Windows installer (.exe) is built by GitHub Actions and attached automatically in a few minutes." >> "$GHLOG" 2>&1 && \
+  touch "$ROOT/.gh_done4"
+  echo "GH4_END https://github.com/$LOGIN/AM-Q" >> "$GHLOG"
 fi
 
 echo "=== BITTI ==="

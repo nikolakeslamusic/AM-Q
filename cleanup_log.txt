@@ -1,0 +1,6 @@
+BULUNANLAR:
+/Library/Audio/Plug-Ins/Components/Newfangled Saturate.component
+/Library/Application Support/Avid/Audio/Plug-Ins/Newfangled Audio/Newfangled Saturate.aaxplugin
+
+COPE_TASINDI
+CLEANUP_END
