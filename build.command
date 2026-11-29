@@ -35,7 +35,7 @@ if [ ! -f "$ROOT/.rtk_done2" ]; then
   touch "$ROOT/.rtk_done2"
 fi
 
-echo "=== AMK EQ build $(date) ==="
+echo "=== AM-Q build $(date) ==="
 echo "macOS: $(sw_vers -productVersion)  arch: $(uname -m)"
 
 # 1) Xcode Command Line Tools
@@ -83,7 +83,7 @@ ARCH="arm64;x86_64"   # Universal: Apple Silicon + Intel
 [ "$BUILD_RC" -eq 0 ] || fail "build"
 
 # 5) Kopyala + imzala
-NAME="AMK EQ"
+NAME="AM-Q"
 ART="$ROOT/build.nosync/StructQ_artefacts/Release"
 [ -d "$ART/VST3/$NAME.vst3" ] || ART="$ROOT/build.nosync/StructQ_artefacts"
 # eski StructQ paketleri + iCloud kopyalari
@@ -100,6 +100,8 @@ if [ "$INSTALL" = "1" ]; then
 mkdir -p "$HOME/Library/Audio/Plug-Ins/VST3" "$HOME/Library/Audio/Plug-Ins/Components"
 rm -rf "$HOME/Library/Audio/Plug-Ins/VST3/StructQ.vst3" "$HOME/Library/Audio/Plug-Ins/Components/StructQ.component"
 rm -rf "$HOME/Library/Audio/Plug-Ins/VST3/$NAME.vst3" "$HOME/Library/Audio/Plug-Ins/Components/$NAME.component"
+# eski ad (1.0.0)
+rm -rf "$HOME/Library/Audio/Plug-Ins/VST3/AMK EQ.vst3" "$HOME/Library/Audio/Plug-Ins/Components/AMK EQ.component" "$ROOT/AMK EQ.vst3" "$ROOT/AMK EQ.component"
 cp -R "$ROOT/$NAME.vst3" "$HOME/Library/Audio/Plug-Ins/VST3/"
 cp -R "$ROOT/$NAME.component" "$HOME/Library/Audio/Plug-Ins/Components/"
 killall -9 AudioComponentRegistrar 2>/dev/null
@@ -124,9 +126,9 @@ for k in vst3 au; do
   pkgbuild --analyze --root "$W/$k" "$W/$k.plist" >/dev/null
   plutil -replace 0.BundleIsRelocatable -bool NO "$W/$k.plist"
 done
-pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amkeq.vst3 --version 1.0 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
-pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amkeq.au --version 1.0 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
-productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AMK EQ 1.0 macOS Installer.pkg" || fail "productbuild"
+pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amq.vst3 --version 1.0.1 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
+pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amq.au --version 1.0.1 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
+productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AM-Q 1.0.1 macOS Installer.pkg" || fail "productbuild"
 rm -rf "$W"
 fi
 
@@ -164,6 +166,42 @@ if [ ! -f "$ROOT/.gh_done" ]; then
   else
     echo "GH_AUTH_FAILED" >> "$GHLOG"
   fi
+fi
+
+
+# 9) Tek seferlik: workflow izni ile push + release
+if [ ! -f "$ROOT/.gh_done2" ]; then
+  export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  GHLOG="$ROOT/gh_log2.txt"; : > "$GHLOG"
+  cd "$ROOT"
+  echo "GITHUB_REFRESH_START" >> "$GHLOG"
+  gh auth refresh -h github.com -s workflow --clipboard < /dev/null >> "$GHLOG" 2>&1
+  gh auth status >> "$GHLOG" 2>&1
+  git push -u origin main >> "$GHLOG" 2>&1 && \
+  gh release create v1.0.0 "$ROOT/Installer/AMK EQ 1.0 macOS Installer.pkg" --title "AMK EQ 1.0" \
+    --notes "macOS installer (VST3 + AU, universal) attached. The Windows installer (.exe) is built by GitHub Actions and attached here automatically in a few minutes." >> "$GHLOG" 2>&1 && \
+  touch "$ROOT/.gh_done2"
+  echo "GH2_END" >> "$GHLOG"
+fi
+
+
+# 10) Tek seferlik: v1.0.1 (AM-Q) GitHub'a yayinla
+if [ ! -f "$ROOT/.gh_done3" ] && [ ! -f "$ROOT/.hold_publish" ]; then
+  export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  GHLOG="$ROOT/gh_log3.txt"; : > "$GHLOG"
+  cd "$ROOT"
+  mkdir -p .github/workflows && cp ci/github-build.yml .github/workflows/build.yml
+  git add -A >> "$GHLOG" 2>&1
+  git commit -q -m "AM-Q 1.0.1: rename (AMK EQ -> AM-Q), header logo/tagline/mode plate" >> "$GHLOG" 2>&1
+  gh repo rename AM-Q --yes >> "$GHLOG" 2>&1
+  LOGIN=$(gh api user -q .login)
+  git remote set-url origin "https://github.com/$LOGIN/AM-Q.git"
+  gh repo edit "$LOGIN/AM-Q" --description "AM-Q: free open-source EQ (VST3/AU) with digital + analog console modes. Vibe coded with AI." >> "$GHLOG" 2>&1
+  git push origin main >> "$GHLOG" 2>&1 && \
+  gh release create v1.0.1 "$ROOT/Installer/AM-Q 1.0.1 macOS Installer.pkg" --repo "$LOGIN/AM-Q" --title "AM-Q 1.0.1" \
+    --notes "Renamed from AMK EQ to AM-Q. New header (logo, tagline, version, current mode plate). macOS installer (VST3 + AU, universal) attached; the Windows installer (.exe) is built by GitHub Actions and attached automatically in a few minutes. Installing 1.0.1 removes the old 'AMK EQ' plugin files." >> "$GHLOG" 2>&1 && \
+  touch "$ROOT/.gh_done3"
+  echo "GH3_END https://github.com/$LOGIN/AM-Q" >> "$GHLOG"
 fi
 
 echo "=== BITTI ==="

@@ -1,0 +1,16 @@
+GITHUB_REFRESH_START
+
+! One-time code (013C-8B27) copied to clipboard
+Open this URL to continue in your web browser: https://github.com/login/device
+✓ Authentication complete.
+github.com
+  ✓ Logged in to github.com account nikolakeslamusic (keyring)
+  - Active account: true
+  - Git operations protocol: https
+  - Token: gho_************************************
+  - Token scopes: 'gist', 'read:org', 'repo', 'workflow'
+To https://github.com/nikolakeslamusic/AMK-EQ.git
+ * [new branch]      main -> main
+branch 'main' set up to track 'origin/main'.
+https://github.com/nikolakeslamusic/AMK-EQ/releases/tag/v1.0.0
+GH2_END

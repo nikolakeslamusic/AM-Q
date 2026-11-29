@@ -18,6 +18,7 @@ public:
 
 private:
     void onFrame();
+    int lastModeKey = -1;
 
     void positionPanel (bool animate);
     void setupKnob (juce::Slider&, juce::Label&, const juce::String& text, double defaultValue, int textW = 48);

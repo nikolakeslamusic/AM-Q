@@ -37,7 +37,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AMK-EQ-Windows-Installer
+          name: AM-Q-Windows-Installer
           path: win-installer/Output/*.exe
 
       - name: Attach to release

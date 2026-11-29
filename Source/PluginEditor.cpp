@@ -233,18 +233,78 @@ void StructQAudioProcessorEditor::paint (juce::Graphics& g)
     g.fillRect (0, footerArea.getY(), getWidth(), 2);
     }
 
-    // logo
-    auto logo = headerArea.withTrimmedLeft (juce::roundToInt (getWidth() * 0.13f)).withWidth (120).toFloat();
-    const auto lf = uiFont (19.0f, true);
-    const float sw = juce::GlyphArrangement::getStringWidth (lf, "AMK ");
-    g.setFont (lf);
-    g.setColour (juce::Colours::black.withAlpha (0.7f));
-    g.drawText ("AMK", logo.translated (0.0f, 1.0f), juce::Justification::centredLeft);
-    g.drawText ("EQ", logo.withTrimmedLeft (sw).translated (0.0f, 1.0f), juce::Justification::centredLeft);
-    g.setColour (Colours::text);
-    g.drawText ("AMK", logo, juce::Justification::centredLeft);
-    g.setColour (Colours::accent);
-    g.drawText ("EQ", logo.withTrimmedLeft (sw), juce::Justification::centredLeft);
+    // logo: "AM-Q" + tagline/version + current mode plate
+    {
+        auto hdr = headerArea.toFloat();
+        float x = (float) juce::roundToInt (getWidth() * 0.13f);
+        const float xMax = (float) juce::roundToInt (getWidth() * 0.405f) - 8.0f;
+        const auto lf = uiFont (20.0f, true);
+        const float wAM = juce::GlyphArrangement::getStringWidth (lf, "AM");
+        const float wDash = juce::GlyphArrangement::getStringWidth (lf, "-");
+        const float wQ = juce::GlyphArrangement::getStringWidth (lf, "Q");
+        auto drawPart = [&] (const juce::String& t, float px, float w, juce::Colour c)
+        {
+            const juce::Rectangle<float> r (px, hdr.getY(), w + 2.0f, hdr.getHeight());
+            g.setColour (juce::Colours::black.withAlpha (0.7f));
+            g.drawText (t, r.translated (0.0f, 1.0f), juce::Justification::centredLeft, false);
+            g.setColour (c);
+            g.drawText (t, r, juce::Justification::centredLeft, false);
+        };
+        g.setFont (lf);
+        drawPart ("AM", x, wAM, Colours::text);
+        drawPart ("-", x + wAM + 1.0f, wDash, Colours::textDim);
+        drawPart ("Q", x + wAM + wDash + 2.0f, wQ, Colours::accent);
+        x += wAM + wDash + wQ + 12.0f;
+
+        // engraved divider
+        g.setColour (juce::Colours::black.withAlpha (0.6f));
+        g.fillRect (x, hdr.getY() + 11.0f, 1.0f, hdr.getHeight() - 22.0f);
+        g.setColour (juce::Colours::white.withAlpha (0.08f));
+        g.fillRect (x + 1.0f, hdr.getY() + 11.0f, 1.0f, hdr.getHeight() - 22.0f);
+        x += 10.0f;
+
+        // tagline + version
+        if (x + 84.0f < xMax)
+        {
+            g.setFont (uiFont (9.5f, true));
+            g.setColour (Colours::textDim);
+            g.drawText ("MULTI-MODE EQ", juce::Rectangle<float> (x, hdr.getCentreY() - 12.0f, 90.0f, 12.0f), juce::Justification::centredLeft, false);
+            g.setFont (uiFont (9.0f, false));
+            g.setColour (Colours::textDim.withAlpha (0.7f));
+            g.drawText ("v" + juce::String (JucePlugin_VersionString), juce::Rectangle<float> (x, hdr.getCentreY() + 1.0f, 90.0f, 11.0f), juce::Justification::centredLeft, false);
+            x += 92.0f;
+        }
+
+        // mode plate: lamp + DIGITAL / console name
+        const bool an = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
+        juce::String mode = "DIGITAL";
+        if (an)
+            if (auto* p = proc.apvts.getParameter (ID::driveType))
+                mode = p->getCurrentValueAsText().toUpperCase();
+        const auto pf = uiFont (9.5f, true);
+        const float pw = juce::GlyphArrangement::getStringWidth (pf, mode) + 30.0f;
+        if (x + pw < xMax)
+        {
+            const juce::Rectangle<float> plate (x, hdr.getCentreY() - 10.0f, pw, 20.0f);
+            g.setColour (juce::Colours::black.withAlpha (0.45f));
+            g.fillRoundedRectangle (plate, 3.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.07f));
+            g.drawRoundedRectangle (plate.translated (0.0f, 1.0f), 3.0f, 1.0f);
+            g.setColour (juce::Colours::black.withAlpha (0.6f));
+            g.drawRoundedRectangle (plate, 3.0f, 1.0f);
+            const juce::Rectangle<float> lampR (plate.getX() + 8.0f, plate.getCentreY() - 3.5f, 7.0f, 7.0f);
+            const auto lampC = an ? Colours::lamp : Colours::accent;
+            g.setColour (lampC.withAlpha (0.25f));
+            g.fillEllipse (lampR.expanded (3.0f));
+            g.setColour (lampC);
+            g.fillEllipse (lampR);
+            g.setColour (juce::Colours::white.withAlpha (0.5f));
+            g.fillEllipse (lampR.getX() + 1.5f, lampR.getY() + 1.0f, 2.5f, 2.0f);
+            g.setFont (pf);
+            g.setColour (Colours::text.withAlpha (0.9f));
+            g.drawText (mode, plate.withTrimmedLeft (21.0f), juce::Justification::centredLeft, false);
+        }
+    }
 
     // preamp strip frame
     if (! driveArea.isEmpty())
@@ -409,6 +469,8 @@ void StructQAudioProcessorEditor::onFrame()
                             : juce::String ("Processing mode"));
     {
         const bool an = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
+        const int modeKey = an ? 1 + (int) proc.apvts.getRawParameterValue (ID::driveType)->load() : 0;
+        if (modeKey != lastModeKey) { lastModeKey = modeKey; repaint (headerArea); }
         for (auto* c : { (juce::Component*) &driveBox, (juce::Component*) &driveSl, (juce::Component*) &mixSl })
             if (c->isEnabled() != an) { c->setEnabled (an); c->setAlpha (an ? 1.0f : 0.35f); }
     }
