@@ -136,16 +136,19 @@ fi
 # 7) macOS installer (.pkg): VST3 + AU -> /Library/Audio/Plug-Ins (MAKE_PKG=1 ile)
 MAKE_PKG=1
 if [ "$MAKE_PKG" = "1" ]; then
-INST="$ROOT/Installer"; W="$INST/work"
-rm -rf "$W"; mkdir -p "$W/vst3" "$W/au"
+INST="$ROOT/Installer"; W="$(mktemp -d)"   # outside iCloud, whose attributes break the signature
+mkdir -p "$INST" "$W/vst3" "$W/au"
 cp -R "$ROOT/$NAME.vst3" "$W/vst3/"; cp -R "$ROOT/$NAME.component" "$W/au/"
+for p in "$W/vst3/$NAME.vst3" "$W/au/$NAME.component"; do
+  xattr -cr "$p"; codesign --force --deep -s - "$p" && codesign --verify --deep --strict "$p" || fail "sign pkg"
+done
 for k in vst3 au; do
   pkgbuild --analyze --root "$W/$k" "$W/$k.plist" >/dev/null
   plutil -replace 0.BundleIsRelocatable -bool NO "$W/$k.plist"
 done
-pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amq.vst3 --version 1.0.2 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
-pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amq.au --version 1.0.2 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
-productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AM-Q 1.0.2 macOS Installer.pkg" || fail "productbuild"
+pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amq.vst3 --version 1.0.3 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
+pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amq.au --version 1.0.3 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
+productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AM-Q 1.0.3 macOS Installer.pkg" || fail "productbuild"
 rm -rf "$W"
 fi
 
