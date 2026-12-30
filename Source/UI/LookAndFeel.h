@@ -7,47 +7,73 @@ namespace sq
 namespace Colours
 {
     // current palette (set per paint from the component's desk style - see applyTheme)
-    inline juce::Colour background   { 0xff0d0809 };
-    inline juce::Colour bar          { 0xff1b1314 };
-    inline juce::Colour panel        { 0xff1f1617 };
-    inline juce::Colour panelLight   { 0xff2e2224 };
-    inline juce::Colour outline      { 0xff45302f };
-    inline juce::Colour text         { 0xfff1e5d4 };
-    inline juce::Colour textDim      { 0xffa48f86 };
-    inline juce::Colour accent       { 0xffe23a4b };
-    inline juce::Colour accentDark   { 0xff8e1c2a };
-    inline juce::Colour lamp         { 0xffff4a4a };
+    inline juce::Colour background   { 0xff15181b };
+    inline juce::Colour outline      { 0xff2a2f34 };
+    inline juce::Colour text         { 0xffc9ced2 };   // printing on the face plate
+    inline juce::Colour textDim      { 0xff7d868d };
+    inline juce::Colour value        { 0xffffffff };   // knob values
+    inline juce::Colour accent       { 0xfff1d56b };
     inline juce::Colour transient    { 0xffffb35c };
     inline juce::Colour sustain      { 0xff63d3c6 };
-    inline juce::Colour metalLight   { 0xff3a2e2d };
-    inline juce::Colour metalDark    { 0xff171112 };
-    inline juce::Colour metal        { 0xff2a1e1f };   // header / footer / panel strip
-    inline juce::Colour plotTop      { 0xff1e1315 };   // analyzer background
-    inline juce::Colour plotBottom   { 0xff070404 };
-    inline juce::Colour popup        { 0xf41a1213 };
+    inline juce::Colour faceTop      { 0xff15181b };   // face plate
+    inline juce::Colour faceBottom   { 0xff15181b };
+    inline juce::Colour edge         { 0xff2a2f34 };   // lit edge of the face plate
+    inline juce::Colour keyTop       { 0xff262b30 };   // keys (buttons)
+    inline juce::Colour keyBottom    { 0xff262b30 };
+    inline juce::Colour keyOnTop     { 0xff4a5057 };
+    inline juce::Colour keyOnBottom  { 0xff4a5057 };
+    inline juce::Colour keyInk       { 0xffaeb6bc };
+    inline juce::Colour keyInkOn     { 0xffffffff };
+    // the graph and the menus look the same in every mode
+    inline const juce::Colour plotTop    { 0xff1c2126 };
+    inline const juce::Colour plotBottom { 0xff12161a };
+    inline const juce::Colour popup      { 0xf4181b1f };
+    inline const juce::Colour popupText  { 0xffe4e7e9 };
 }
 
-/** Knob style: Digital when the EQ is in digital mode, otherwise the selected console model. */
-enum class DeskStyle { SSL = 0, Neve, EMI, Tape, Digital };
+/** Look of the plugin: the selected console, or Digital while the saturation is off. */
+enum class DeskStyle { British = 0, ClassA, Abbey, Digital };
 
-/** Switch the global palette to a desk theme (Digital = crimson). */
+/** Switch the global palette to a desk theme. */
 void applyTheme (DeskStyle);
 /** Apply the theme of the look-and-feel this component uses (call first in paint()). */
 void applyThemeFor (juce::Component&);
 /** Desk style of the palette currently applied. */
 DeskStyle currentTheme() noexcept;
 bool isAnalogTheme() noexcept;
-/** Recessed bezel (window into the console face) around an area - analog themes. */
-void drawBezel (juce::Graphics&, juce::Rectangle<float> area);
-/** Engraved groove line across a panel (analog themes). */
-void drawGroove (juce::Graphics&, float x0, float x1, float y);
+/** Colours of the graph. Only the line follows the desk, the ground is the same in every mode. */
+struct GraphColours { juce::Colour line, top, bottom; };
+GraphColours graphColours (DeskStyle);
 
 juce::Colour bandColour (int band);
 juce::Font uiFont (float height, bool bold = false);
+/** Like Graphics::drawText, but the letters stand exactly on a row of pixels: sharp on every screen. */
+void crispText (juce::Graphics&, const juce::String&, juce::Rectangle<float> area, juce::Justification);
 
-/** Brushed-metal strip with fine grain (header / footer / panels). */
-void drawBrushedMetal (juce::Graphics&, juce::Rectangle<float> area, juce::Colour base, float cornerRadius = 0.0f);
-void drawScrew (juce::Graphics&, juce::Point<float> centre, float radius);
+/** Draws a picture that is painted only once, until it is cleared or the size or the screen changes. */
+void drawKept (juce::Graphics&, juce::Image& kept, juce::Rectangle<int> bounds, bool opaque, const std::function<void (juce::Graphics&)>& paint);
+
+/** Face plate of the current desk (painted steel, brushed aluminium or flat dark). */
+void drawFace (juce::Graphics&, juce::Rectangle<float> area, float cornerRadius = 0.0f);
+/** A key (button) of the current desk with its printing; arrow = drop-down. */
+void drawKey (juce::Graphics&, juce::Rectangle<float> area, const juce::String& text, bool on, bool enabled,
+              bool highlighted, bool down, bool arrow = false);
+
+/** Footer strip in the colours of the desk; the saturation part (from tabLeft to tabRight) is sunk. */
+void drawShelf (juce::Graphics&, juce::Rectangle<float> area, float tabLeft, float tabRight);
+/** Colour of the printing on the footer strip. */
+juce::Colour shelfInk();
+/** The AM-Q sign: a Q with an EQ curve running through it, 26 x 26. */
+void drawLogo (juce::Graphics&, float x, float y);
+
+/** Footer button property: printed on the strip without a box (1), with a lamp above (2). */
+inline const juce::Identifier onShelf { "onShelf" };
+/** Slider property: colour of the cap on the British E knobs. */
+inline const juce::Identifier capColour { "cap" };
+/** Slider property: arc of the Digital knobs starts at the centre. */
+inline const juce::Identifier bipolar { "bipolar" };
+/** Slider property: small knob with its name and value printed next to it. */
+inline const juce::Identifier inlineName { "inlineName" };
 
 class StructQLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -63,27 +89,22 @@ public:
 
     void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour& backgroundColour,
                                bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
-    void drawButtonText (juce::Graphics&, juce::TextButton&, bool highlighted, bool down) override;
+    void drawButtonText (juce::Graphics&, juce::TextButton&, bool, bool) override {}   // printed by drawKey
 
     void drawComboBox (juce::Graphics&, int width, int height, bool isButtonDown,
                        int buttonX, int buttonY, int buttonW, int buttonH, juce::ComboBox&) override;
     juce::Font getComboBoxFont (juce::ComboBox&) override { return uiFont (12.5f); }
     void positionComboBoxText (juce::ComboBox&, juce::Label&) override;
 
-    juce::Font getPopupMenuFont() override { return uiFont (13.0f); }
+    juce::Font getPopupMenuFont() override { return uiFont (14.0f); }
     void drawPopupMenuBackground (juce::Graphics&, int width, int height) override;
 
     juce::Label* createSliderTextBox (juce::Slider&) override;
-    juce::Font getLabelFont (juce::Label&) override { return uiFont (11.0f); }
+    juce::Font getLabelFont (juce::Label& l) override { return l.getFont(); }
 
 private:
     void applyColours();
-    void drawScale (juce::Graphics&, float cx, float cy, float r, float start, float end, int ticks, juce::Colour);
-    void knobSSL  (juce::Graphics&, float cx, float cy, float r, float angle, juce::Colour cap, bool enabled);
-    void knobNeve (juce::Graphics&, float cx, float cy, float r, float angle, juce::Colour cap, bool enabled);
-    void knobEMI  (juce::Graphics&, float cx, float cy, float r, float angle, juce::Colour cap, bool enabled);
-    void knobTape (juce::Graphics&, float cx, float cy, float r, float angle, juce::Colour cap, bool enabled);
-    void knobDigital (juce::Graphics&, float cx, float cy, float radius, float angle, float startAngle, float endAngle, float fromAngle, juce::Colour cap, bool enabled);
+    void drawKnob (juce::Graphics&, juce::Point<float> centre, float radius, float angle, juce::Colour cap);
 
     DeskStyle style = DeskStyle::Digital;
 };

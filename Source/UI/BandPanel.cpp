@@ -12,12 +12,10 @@ BandPanel::BandPanel (StructQAudioProcessor& p) : proc (p)
 
     slopeBox.addItemList (slopeNames(), 1);
     slopeBox.setTooltip ("Slope");
-    slopeBox.getProperties().set ("flat", true);
     addAndMakeVisible (slopeBox);
 
     chanBox.addItemList (channelNames(), 1);
     chanBox.setTooltip ("Stereo placement");
-    chanBox.getProperties().set ("flat", true);
     addAndMakeVisible (chanBox);
 
     placement.setWeights ({ 0.8f, 1.25f, 1.15f });
@@ -26,13 +24,18 @@ BandPanel::BandPanel (StructQAudioProcessor& p) : proc (p)
     addChildComponent (placement);
 
     dynBtn.setClickingTogglesState (true);
+    dynBtn.setTooltip ("Dynamic EQ");
     addAndMakeVisible (dynBtn);
     scBtn.setClickingTogglesState (true);
     scBtn.setTooltip ("Drive the dynamic EQ from the external side-chain input");
     addChildComponent (scBtn);
 
     bypassBtn.setClickingTogglesState (true);
+    bypassBtn.setTooltip ("Bypass this band");
     addAndMakeVisible (bypassBtn);
+    soloBtn.setTooltip ("Listen to this band only");
+    soloBtn.onClick = [this] { proc.soloBand.store (proc.soloBand.load() == band ? -1 : band); };
+    addAndMakeVisible (soloBtn);
 
     delBtn.onClick = [this] { if (onDelete) onDelete(); };
     addAndMakeVisible (delBtn);
@@ -41,8 +44,7 @@ BandPanel::BandPanel (StructQAudioProcessor& p) : proc (p)
     addAndMakeVisible (prevBtn);
     addAndMakeVisible (nextBtn);
     bandNum.setJustificationType (juce::Justification::centred);
-    bandNum.setFont (uiFont (11.0f));
-    bandNum.setColour (juce::Label::textColourId, Colours::textDim);
+    bandNum.setFont (uiFont (13.0f));
     bandNum.setInterceptsMouseClicks (false, false);
     addAndMakeVisible (bandNum);
 
@@ -51,16 +53,15 @@ BandPanel::BandPanel (StructQAudioProcessor& p) : proc (p)
     setupKnob (q, qL, "Q", 1.0);
     setupKnob (thr, thrL, "THRESHOLD", -30.0);
     setupKnob (range, rangeL, "RANGE", -6.0);
+    gain.getProperties().set (bipolar, true);
+    freq.getProperties().set (capColour, (juce::int64) 0xff35608a);
+    gain.getProperties().set (capColour, (juce::int64) 0xff3f7a54);
+    thr.getProperties().set (capColour, (juce::int64) 0xff7a5a3a);
     for (auto* c : { (juce::Component*) &thr, (juce::Component*) &thrL, (juce::Component*) &range, (juce::Component*) &rangeL })
         c->setVisible (false);
 
-    wingTitle.setText ("DYNAMIC", juce::dontSendNotification);
-    wingTitle.setFont (uiFont (8.5f, true));
-    wingTitle.setColour (juce::Label::textColourId, Colours::textDim);
-    wingTitle.setInterceptsMouseClicks (false, false);
-    addChildComponent (wingTitle);
-
     setSize (mainWidth, panelHeight);
+    setBufferedToImage (true);   // the graph below repaints every frame, the panel does not have to
 }
 
 BandPanel::~BandPanel()
@@ -71,16 +72,16 @@ BandPanel::~BandPanel()
 void BandPanel::setupKnob (juce::Slider& s, juce::Label& l, const juce::String& name, double def)
 {
     s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-    s.setTextBoxStyle (juce::Slider::TextBoxAbove, false, 64, 13);
-    s.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
+    s.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 76, 16);
+    s.setRotaryParameters (juce::MathConstants<float>::pi * 1.222f, juce::MathConstants<float>::pi * 2.778f, true);
     s.setMouseDragSensitivity (200);
     s.setDoubleClickReturnValue (true, def);
     s.onDragStart = [this] { proc.undoManager.beginMouseGesture(); };
     addAndMakeVisible (s);
     l.setText (name, juce::dontSendNotification);
     l.setJustificationType (juce::Justification::centred);
-    l.setFont (uiFont (9.5f, true));
-    l.setColour (juce::Label::textColourId, Colours::text.withAlpha (0.85f));
+    l.setFont (uiFont (11.6f).withExtraKerningFactor (0.08f));
+    l.setBorderSize (juce::BorderSize<int> (0));
     l.setInterceptsMouseClicks (false, false);
     addAndMakeVisible (l);
 }
@@ -111,9 +112,6 @@ void BandPanel::setBand (int b)
     for (auto* k : { &freq, &gain, &q, &thr, &range })
         k->setColour (juce::Slider::rotarySliderFillColourId, col);
     shapeSel.setAccent (col);
-    bypassBtn.setAccent (col);
-    dynBtn.setAccent (col);
-    scBtn.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffff9a6a));
     bandNum.setText (juce::String (b + 1), juce::dontSendNotification);
 
     refreshFromParams();
@@ -151,10 +149,11 @@ bool BandPanel::refreshFromParams()
     // wing: dynamic controls (when dynamic is on) and T/S placement (when the T/S split is on)
     const bool wantWing = dynOn || tsOn;
     for (auto* c : { (juce::Component*) &thr, (juce::Component*) &thrL, (juce::Component*) &range,
-                     (juce::Component*) &rangeL, (juce::Component*) &scBtn, (juce::Component*) &wingTitle })
+                     (juce::Component*) &rangeL, (juce::Component*) &scBtn })
         c->setVisible (dynOn);
     placement.setVisible (tsOn);
-    placement.setBounds (mainWidth + 2, dynOn ? 90 : 50, wingWidth - 14, dynOn ? 18 : 22);
+    placement.setBounds (mainWidth, dynOn ? 113 : 66, wingWidth - 22, 24);
+    soloBtn.setToggleState (proc.soloBand.load() == band, juce::dontSendNotification);
     scBtn.setButtonText (bp.sc && dynOn && ! proc.isSidechainConnected() ? "SC?" : "SC");
 
     const float a = bp.bypass ? 0.45f : 1.0f;
@@ -171,113 +170,76 @@ bool BandPanel::refreshFromParams()
     return false;
 }
 
-juce::Path BandPanel::outline() const
-{
-    // body with a gentle raised arch over the GAIN knob
-    const float w = (float) mainWidth, h = (float) panelHeight, top = 14.0f, rad = 12.0f;
-    juce::Path p;
-    p.startNewSubPath (rad, top + 8.0f);
-    p.quadraticTo (rad, top, rad + 10.0f, top);
-    p.lineTo (w * 0.30f, top);
-    p.cubicTo (w * 0.40f, top, w * 0.42f, 2.0f, w * 0.5f, 2.0f);
-    p.cubicTo (w * 0.58f, 2.0f, w * 0.60f, top, w * 0.70f, top);
-    p.lineTo (w - rad - 10.0f, top);
-    p.quadraticTo (w - rad, top, w - rad, top + 8.0f);
-    p.closeSubPath();
-    juce::Path body;
-    body.addRoundedRectangle (4.0f, top, w - 8.0f, h - top - 4.0f, rad);
-    p.addPath (body);
-    return p;
-}
-
 void BandPanel::paint (juce::Graphics& g)
 {
     applyThemeFor (*this);
-    const auto col = band >= 0 ? bandColour (band) : Colours::outline;
-    const float h = (float) panelHeight;
+    const bool analog = isAnalogTheme();
+    const juce::Rectangle<float> body (8.0f, 4.0f, (float) mainWidth - 16.0f, 146.0f);
 
-    // wing (behind the body)
-    if (wing)
+    auto plate = [&] (juce::Rectangle<float> r)
     {
-        auto wr = juce::Rectangle<float> ((float) mainWidth - 20.0f, 22.0f, (float) wingWidth + 14.0f, h - 30.0f);
-        g.setColour (juce::Colours::black.withAlpha (0.25f));
-        g.fillRoundedRectangle (wr.translated (0.0f, 3.0f), 10.0f);
-        drawBrushedMetal (g, wr, Colours::metal.darker (0.12f), 10.0f);
-        g.setColour (juce::Colours::black.withAlpha (0.7f));
-        g.drawRoundedRectangle (wr, 10.0f, 1.0f);
-    }
+        for (int i = 0; i < 6; ++i)
+        {
+            g.setColour (juce::Colours::black.withAlpha (0.10f));
+            g.fillRoundedRectangle (r.expanded (3.0f - (float) i * 0.6f).translated (0.0f, 4.0f), 11.0f);
+        }
+        if (analog)
+            drawFace (g, r, 9.0f);
+        else
+        {
+            g.setColour (juce::Colour (0xff1f2429));
+            g.fillRoundedRectangle (r, 9.0f);
+        }
+        g.setColour (analog ? Colours::edge : juce::Colour (0xff3a4148));
+        g.drawRoundedRectangle (r.reduced (0.6f), 8.5f, 1.0f);
+    };
 
-    juce::Path shape;
-    shape.addRoundedRectangle (4.0f, 14.0f, (float) mainWidth - 8.0f, h - 18.0f, 12.0f);
-    juce::Path arch;
-    {
-        const float w = (float) mainWidth;
-        arch.startNewSubPath (w * 0.28f, 15.0f);
-        arch.cubicTo (w * 0.40f, 15.0f, w * 0.42f, 3.0f, w * 0.5f, 3.0f);
-        arch.cubicTo (w * 0.58f, 3.0f, w * 0.60f, 15.0f, w * 0.72f, 15.0f);
-        arch.closeSubPath();
-    }
-    shape.addPath (arch);
+    if (wing)   // sits behind the body
+        plate ({ body.getRight() - 16.0f, body.getY() + 10.0f, (float) wingWidth + 12.0f, body.getHeight() - 20.0f });
+    plate (body);
 
-    for (int i = 0; i < 5; ++i)
-    {
-        g.setColour (juce::Colours::black.withAlpha (0.08f));
-        g.fillPath (shape, juce::AffineTransform::translation (0.0f, 2.0f + (float) i));
-    }
-    {
-        juce::Graphics::ScopedSaveState save (g);
-        g.reduceClipRegion (shape);
-        drawBrushedMetal (g, shape.getBounds(), Colours::metal.brighter (0.03f), 0.0f);
-    }
-    g.setColour (juce::Colours::black.withAlpha (0.7f));
-    g.strokePath (shape, juce::PathStrokeType (1.2f));
-
-    // band colour tab on the arch
-    g.setColour (col);
-    g.fillRoundedRectangle ((float) mainWidth * 0.5f - 22.0f, 4.5f, 44.0f, 2.0f, 1.0f);
-
-    if (wing && dynBtn.getToggleState())
-    {
-        g.setColour (juce::Colours::black.withAlpha (0.45f));
-        g.drawHorizontalLine (84, (float) mainWidth + 2.0f, (float) (mainWidth + wingWidth) - 10.0f);
-    }
+    if (band < 0) return;
+    const juce::Rectangle<float> dot (body.getX() + 15.0f, body.getY() + 14.0f, 16.0f, 16.0f);
+    g.setColour (bandColour (band));
+    g.fillEllipse (dot);
+    g.setColour (juce::Colour (0xff111111));
+    g.setFont (uiFont (11.5f, true));
+    crispText (g, juce::String (band + 1), dot, juce::Justification::centred);
 }
 
 void BandPanel::resized()
 {
-    // --- main body (Pro-Q 4 placement)
-    bypassBtn.setBounds (5, 23, 22, 22);
-    shapeSel.setBounds (4, 52, 84, 24);
-    slopeBox.setBounds (8, 80, 76, 20);
+    const int bx = 8, by = 4, right = mainWidth - 8;   // body, inside its shadow
+    shapeSel.setBounds (bx + 15, by + 43, 86, 26);
+    slopeBox.setBounds (bx + 15, by + 72, 86, 26);
+    dynBtn.setBounds (bx + 15, by + 101, 86, 26);
+    chanBox.setBounds (right - 101, by + 43, 86, 26);
+    soloBtn.setBounds (right - 101, by + 72, 86, 26);
+    bypassBtn.setBounds (right - 101, by + 101, 86, 26);
 
-    auto knob = [] (juce::Slider& s, juce::Label& l, int cx, int top, int size)
+    // r = outer radius of the printed scale
+    auto knob = [] (juce::Slider& s, juce::Label& l, int cx, int cy, int r)
     {
-        s.setBounds (cx - 32, top - 14, 64, size + 14);
-        l.setBounds (cx - 32, top + size, 64, 13);
+        s.setBounds (cx - 40, cy - r, 80, r * 2 + 18);
+        l.setBounds (cx - 40, cy - r - 17, 80, 14);
     };
-    knob (freq, freqL, 132, 36, 54);
-    knob (gain, gainL, 221, 24, 68);
-    knob (q, qL, 309, 36, 54);
+    knob (freq, freqL, bx + 158, by + 76, 31);
+    knob (gain, gainL, bx + 254, by + 76, 41);
+    knob (q, qL, bx + 348, by + 76, 31);
 
-    dynBtn.setBounds (256, 30, 20, 20);
-    dynBtn.toFront (false);
-
-    prevBtn.setBounds (360, 23, 16, 20);
-    bandNum.setBounds (375, 23, 16, 20);
-    nextBtn.setBounds (390, 23, 16, 20);
-    delBtn.setBounds (414, 23, 20, 20);
-
-    chanBox.setBounds (354, 56, 82, 22);
+    prevBtn.setBounds (right - 77, by + 12, 18, 20);
+    bandNum.setBounds (right - 61, by + 12, 22, 20);
+    nextBtn.setBounds (right - 41, by + 12, 18, 20);
+    delBtn.setBounds (right - 29 + 4, by + 12, 20, 20);
 
     // --- wing
     const int wx = mainWidth;
-    wingTitle.setBounds (wx + 2, 24, 100, 12);
     auto smallKnob = [] (juce::Slider& s, juce::Label& l, int x, int y)
     {
-        s.setBounds (x, y, 58, 44);
-        l.setBounds (x - 8, y + 44, 74, 11);
+        s.setBounds (x, y, 62, 62);
+        l.setBounds (x - 5, y - 15, 72, 13);
     };
-    smallKnob (thr, thrL, wx + 2, 30);
-    smallKnob (range, rangeL, wx + 62, 30);
-    scBtn.setBounds (wx + 124, 46, 40, 20);
+    smallKnob (thr, thrL, wx, 42);
+    smallKnob (range, rangeL, wx + 64, 42);
+    scBtn.setBounds (wx + 128, 54, 36, 24);
 }

@@ -28,6 +28,17 @@ juce::String freqToString (float hz)
 float stringToFreq (const juce::String& text)
 {
     const auto t = text.trim().toLowerCase();
+    // a note: "A4", "C#2+13" (cents)
+    static const char* const notes = "c d ef g a b";
+    const int step = t.isEmpty() ? -1 : juce::String (notes).indexOfChar (t[0]);
+    if (step >= 0 && t[0] != ' ')
+    {
+        auto rest = t.substring (1);
+        const int shift = rest.startsWithChar ('#') ? 1 : rest.startsWithChar ('b') ? -1 : 0;
+        if (shift != 0) rest = rest.substring (1);
+        const float cents = rest.substring (1).retainCharacters ("+-0123456789.").getFloatValue();
+        return 440.0f * std::exp2 (((float) (step + shift + 12 * (rest.getIntValue() + 1) - 69) + cents * 0.01f) / 12.0f);
+    }
     float v = t.getFloatValue();
     if (t.containsChar ('k'))
         v *= 1000.0f;
@@ -47,7 +58,11 @@ namespace
     juce::AudioParameterFloatAttributes dbAttr()
     {
         return juce::AudioParameterFloatAttributes()
-            .withStringFromValueFunction ([] (float v, int) { return (v > 0.0f ? "+" : "") + juce::String (v, 1) + " dB"; })
+            .withStringFromValueFunction ([] (float v, int)
+            {
+                if (std::abs (v) < 0.05f) v = 0.0f;   // no "-0.0 dB"
+                return (v > 0.0f ? "+" : "") + juce::String (v, 1) + " dB";
+            })
             .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue(); });
     }
 }
@@ -111,12 +126,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::gainScale, 1 }, "Gain Scale", NormalisableRange<float> (-100.0f, 200.0f, 0.1f), 100.0f,
         AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " %"; })));
 
-    layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::driveAmt, 1 }, "Drive", NormalisableRange<float> (0.0f, 10.0f, 0.01f), 0.0f,
-        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return v < 0.05f ? String ("Off") : String (v, 1) + " dB"; })));
+    layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::driveAmt, 1 }, "Drive", NormalisableRange<float> (0.0f, 12.0f, 0.01f), 0.0f,
+        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (v, 1); })));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ID::driveType, 1 }, "Desk Model", driveTypeNames(), 0));
     layout.add (std::make_unique<AudioParameterBool>   (ParameterID { ID::analogEq, 1 }, "Analog EQ Saturation", false));
     layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::driveMix, 1 }, "Drive Mix", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f,
         AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " %"; })));
+
+    layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::driveTrim, 1 }, "Drive Trim", NormalisableRange<float> (-12.0f, 12.0f, 0.01f), 0.0f,
+        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (std::abs (v) < 0.05f ? 0.0f : v, 1); })));
+
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ID::satOrder, 1 }, "Saturation Order", StringArray { "Sat > EQ", "EQ > Sat" }, 0));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ID::satQuality, 1 }, "Oversampling", StringArray { "4x", "8x", "16x", "Off" }, 3));
 
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ID::anaRes, 1 }, "Analyzer Resolution", StringArray { "Low", "Medium", "High", "Maximum" }, 2));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ID::anaSpeed, 1 }, "Analyzer Speed", StringArray { "Very Slow", "Slow", "Medium", "Fast", "Very Fast" }, 2));

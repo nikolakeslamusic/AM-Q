@@ -7,7 +7,6 @@ LinearPhaseEngine::LinearPhaseEngine()
 {
     for (int s = 0; s < 2; ++s)
     {
-        crossActive[s].store (false);
         for (int k = 0; k < 4; ++k)
             conv[s][k] = std::make_unique<juce::dsp::Convolution> (juce::dsp::Convolution::NonUniform { 256 }, queue);
     }
@@ -55,6 +54,7 @@ void LinearPhaseEngine::prepare (double sampleRate, int maxBlockSize)
     scratch.setSize (4, maxBlock, false, true, false);
 
     buildKernels (LPSnapshot {});
+    loadKernels();
     startThread();
 }
 
@@ -79,7 +79,7 @@ void LinearPhaseEngine::run()
 {
     while (! threadShouldExit())
     {
-        if (dirty.exchange (false))
+        if (! ready.load (std::memory_order_acquire) && dirty.exchange (false))
         {
             LPSnapshot s;
             {
@@ -151,14 +151,30 @@ void LinearPhaseEngine::buildKernels (const LPSnapshot& s)
             for (int i = 0; i < N; ++i)
                 w[i] = fftBuf[(size_t) i] * ifftScale * window[(size_t) i];
 
-            conv[si][j]->loadImpulseResponse (std::move (ir), fs,
-                                              juce::dsp::Convolution::Stereo::no,
-                                              juce::dsp::Convolution::Trim::no,
-                                              juce::dsp::Convolution::Normalise::no);
+            kernels[si][j] = std::move (ir);
         }
 
-        crossActive[si].store (cross);
+        kernelsCross[si] = cross;
     }
+    ready.store (true, std::memory_order_release);
+}
+
+void LinearPhaseEngine::loadKernels() noexcept
+{
+    if (! ready.load (std::memory_order_acquire))
+        return;
+
+    for (int si = 0; si < 2; ++si)
+    {
+        for (int j = 0; j < 4; ++j)
+            if (kernels[si][j].getNumSamples() > 0)
+                conv[si][j]->loadImpulseResponse (std::move (kernels[si][j]), fs,
+                                                  juce::dsp::Convolution::Stereo::no,
+                                                  juce::dsp::Convolution::Trim::no,
+                                                  juce::dsp::Convolution::Normalise::no);
+        crossActive[si] = kernelsCross[si];
+    }
+    ready.store (false, std::memory_order_release);
 }
 
 void LinearPhaseEngine::runConv (juce::dsp::Convolution& c, float* data, int n) noexcept
@@ -173,6 +189,7 @@ void LinearPhaseEngine::process (const float* tL, const float* tR, const float* 
                                  float* outL, float* outR, int n) noexcept
 {
     n = juce::jmin (n, maxBlock);
+    loadKernels();
     juce::FloatVectorOperations::clear (outL, n);
     juce::FloatVectorOperations::clear (outR, n);
 
@@ -193,7 +210,7 @@ void LinearPhaseEngine::process (const float* tL, const float* tR, const float* 
         juce::FloatVectorOperations::add (outL, a, n);
         juce::FloatVectorOperations::add (outR, b, n);
 
-        if (crossActive[si].load())
+        if (crossActive[si])
         {
             juce::FloatVectorOperations::copy (c, inR, n);
             juce::FloatVectorOperations::copy (d, inL, n);

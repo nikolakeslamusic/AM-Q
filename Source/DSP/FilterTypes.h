@@ -24,5 +24,5 @@ inline bool typeHasGain (FilterType t) noexcept
         || t == FilterType::HighShelf || t == FilterType::TiltShelf;
 }
 
-inline bool typeHasSlope (FilterType) noexcept { return true; }   // Pro-Q 4: slope for every shape
+inline bool typeHasSlope (FilterType) noexcept { return true; }   // slope for every shape
 } // namespace sq

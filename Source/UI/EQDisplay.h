@@ -3,23 +3,33 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../PluginProcessor.h"
 #include "SpectrumAnalyzer.h"
+#include "LookAndFeel.h"
 
 /**
     The main graph: full-bleed spectrum, band curves, draggable nodes, output meter.
 
     Mouse / keys:
-      double-click empty  : new band            double-click node : delete band
-      drag node           : freq + gain         shift-drag        : fine adjust
-      shift-click node    : add to selection    drag empty area   : lasso select
-      alt/option-drag     : solo (audition)     cmd/ctrl-click    : bypass band
-      wheel               : Q (all selected)    right-click       : band menu
-      arrows              : nudge freq / gain   delete            : delete selection
-      cmd+Z / cmd+shift+Z : undo / redo         cmd+A             : select all
+      click empty         : new band, its shape depends on the place (with a selection: deselect)
+      double-click empty  : new band, selected                  cmd-click empty     : new band
+      drag the curve      : new band under the mouse            drag empty area     : select with a rectangle
+      alt while creating  : dynamic band                        double-click node   : type values
+      drag node           : freq + gain (cuts: freq + Q)        cmd-drag            : freq + Q
+      shift-drag / wheel  : fine                                alt-drag            : one direction only
+      cmd-click node      : add to selection                    shift-click node    : select up to here
+      alt-click node      : disable / enable                    cmd-alt / alt-shift : next shape / next slope
+      wheel               : Q (cuts: slope)                     cmd / alt wheel     : gain / dynamic range
+      right-click         : menu                                arrows, delete, cmd+Z, cmd+shift+Z, cmd+A
 */
 class EQDisplay : public juce::Component
 {
 public:
     explicit EQDisplay (StructQAudioProcessor&);
+    ~EQDisplay() override
+    {
+        proc.undoManager.getSelection = nullptr;
+        proc.undoManager.setSelection = nullptr;
+        setLookAndFeel (nullptr);
+    }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -34,7 +44,7 @@ public:
     bool keyPressed (const juce::KeyPress&) override;
 
     /** Called by the editor every frame. */
-    void refresh();
+    void refresh (int frames, juce::uint64 settings);   // screen refreshes since the last call, fingerprint of all parameters
 
     int getSelectedBand() const noexcept { return primary; }
     void setSelectedBand (int band);
@@ -53,7 +63,7 @@ private:
         bool valid = false;
         sq::BandParams params;
         float dyn = 0.0f, scale = 1.0f;
-        std::vector<float> db, dbStatic;
+        std::vector<float> db, dbStatic, dbRange;
     };
 
     float xForFreq (double f) const;
@@ -66,6 +76,8 @@ private:
     float displayGain (const sq::BandParams&) const;
 
     float raw (const juce::String& id) const;
+    juce::uint64 lastPicture = 0;
+    int stillFrames = 0;
     float bandValue (int band, const char* name) const;
     void setBandValue (int band, const char* name, float value);
     void beginGesture (int band, const char* name);
@@ -73,13 +85,31 @@ private:
     void setBandValueWithGesture (int band, const char* name, float value);
 
     int hitTestNode (juce::Point<float>) const;
-    int createBandAt (juce::Point<float>);
+    /** The band a click at this place makes. */
+    struct NewBand { sq::FilterType type; float freq, gain, q; };
+    NewBand newBandAt (juce::Point<float>) const;
+    int createBand (const NewBand&, bool dynamic);
+    float curveY (float x) const;                       // the overall curve
+    bool nearCurve (juce::Point<float>, float distance) const;
+    int areaBandAt (juce::Point<float>) const;          // band whose coloured area is here
+    bool previewShown() const;
+    void drawPreview (juce::Graphics&, juce::Rectangle<float>);
+    void fitDisplayRange (float gainDB);
     juce::Point<float> rangeHandlePos (int band) const;
     int hitTestRange (juce::Point<float>) const;
     int rangeDragBand = -1, rangeHover = -1;
-    float rangeGrabOffset = 0.0f;
+    float rangeStart = 0.0f;
     void startNodeDrag (int band);
+    void startValueDrag (int band, const juce::MouseEvent&);
+    void dragValue (const juce::MouseEvent&);
+    const char* valueName = nullptr;                    // the number of the label that is held
+    bool valueReset = false, valueMoving = false;
+    juce::Time lastValueTime;
+    std::array<bool, sq::kNumBands> valueBands {};
     void showBandMenu (int band);
+    void showEmptyMenu();
+    void copyBands (bool onlySelected);
+    void pasteBands();
     void notifySelection();
     void clearSelection();
     int countSelected() const;
@@ -88,30 +118,50 @@ private:
     void rebuildBackground();
     void updateCurveCache (int band, const sq::BandParams&, float dyn);
 
-    void drawSpectrum (juce::Graphics&, juce::Rectangle<float>, const sq::SpectrumAnalyzer&, bool filled, bool peak, juce::Colour);
+    void drawSpectrum (juce::Graphics&, juce::Rectangle<float>, const sq::SpectrumAnalyzer&, bool peak, juce::Colour area, juce::Colour line);
     void drawCurves (juce::Graphics&, juce::Rectangle<float>);
     void drawNodes (juce::Graphics&);
-    void drawReadout (juce::Graphics&, int band);
 
-    // node label (hover info box with power / solo / delete / menu, Pro-Q 4 placement)
+    // node label (hover info box with power / solo / delete / menu)
     enum class LabelPart { None, Body, Power, Solo, Close, Menu, Shape };
     juce::Rectangle<float> labelBounds (int band) const;
     LabelPart labelPartAt (juce::Point<float>) const;
     void drawNodeLabel (juce::Graphics&, int band);
     void updateLabelBand (juce::Point<float>);
-    int labelBand = -1;
+    int labelBand = -1, areaHover = -1;
+
+    // strip of filter shapes under the label
+    bool stripOpen() const;
+    bool stripHoverShown() const { return stripOpen() && stripHover >= 0; }
+    juce::Rectangle<float> stripBounds() const;
+    int stripCellAt (juce::Point<float>) const;
+    void chooseFromStrip (int cell);
+    void drawStrip (juce::Graphics&);
+    int stripBand = -1, stripHover = -1;
+    juce::uint32 stripMs = 0;
+    bool stripPress = false;            // the current press belongs to the strip
     LabelPart labelHover = LabelPart::None, labelPressed = LabelPart::None;
     juce::uint32 soloPressMs = 0;
     bool soloWasOn = false;
     int soloSweepBand = -1;
     float soloSweepFreq = 1000.0f, soloSweepX = 0.0f;
     bool soloSwept = false;
-    bool pendingCreate = false;
-    juce::Point<float> pendingPos;
+    enum class Press { None, Empty, Curve, Node };
+    Press press = Press::None;                          // what the mouse button went down on, until it moves
+    juce::Point<float> pressPos;
+    int pressBand = -1, lastCreated = -1;
+    juce::uint32 lastCreatedMs = 0;
+    bool pullFreq = false, addedOnDown = false, hadSelection = false;
+
+    // typing values into the label
+    juce::TextEditor entry;
+    int entryBand = -1, entryRow = 0;
+    void openEntry (int band, int row);
+    void closeEntry (bool apply);
     void drawCursorInfo (juce::Graphics&, juce::Rectangle<float>);
-    void drawMeter (juce::Graphics&);
 
     StructQAudioProcessor& proc;
+    sq::StructQLookAndFeel plotLnf;   // stays Digital: the graph looks the same with every console
     sq::SpectrumAnalyzer preAna, postAna, scAna;
     juce::TextButton rangeBtn;
     void showRangeMenu();
@@ -120,10 +170,16 @@ private:
     // selection / interaction
     std::array<bool, sq::kNumBands> sel {};
     int primary = -1, hover = -1;
-    bool dragging = false, lassoActive = false, soloByDrag = false;
-    juce::Point<float> dragAnchor, dragAccum, lastMouse, cursor, lassoStart;
+    bool dragging = false, lassoActive = false;
+    juce::Point<float> dragAnchor, lastMouse, cursor, lassoStart;
+    float dragX = 0.0f, dragGain = 0.0f, dragQ = 0.0f, dragPerDB = 1.0f;
+    juce::Point<float> dragTravel;
+    static constexpr float zeroAt = 0.3644f, rangeHeight = 0.348f;     // 0 dB line and display range
+    float slopeWheel = 0.0f;
+    std::array<bool, sq::kNumBands> wheelTargets {};
+    juce::uint32 mouseUpMs = 0, slopeWheelMs = 0, slopeStepMs = 0;
     juce::Rectangle<float> lassoRect;
-    std::array<float, sq::kNumBands> startFreq {}, startGain {};
+    std::array<float, sq::kNumBands> startFreq {}, startGain {}, startQ {};
     std::array<bool, sq::kNumBands> startHasGain {};
     bool cursorInside = false;
 
@@ -134,17 +190,19 @@ private:
     std::vector<float> xs;
     std::vector<double> ws;
     int curveCount = 0;
-    double geomFs = 0.0;
+    std::vector<float> total;          // the overall curve in dB
+    static constexpr double curveFs = 768000.0;   // the curves are drawn as the ideal filters, also above half the project's sample rate
     float geomWidth = -1.0f;
     std::array<CurveCache, sq::kNumBands> cache;
-    juce::Image background;
-    int bgTheme = -1;
-    float bgRange = -1.0f, bgScale = 0.0f;
-
-    float meterLevel[2] { -100.0f, -100.0f }, meterHold[2] { -100.0f, -100.0f };
-    int holdCounter[2] { 0, 0 };
+    juce::Image background, overlay;
+    bool overlayChanged = true;
+    float overlayPixels = 0.0f;
+    sq::DeskStyle overlayDesk = sq::DeskStyle::Digital;
+    void drawOverlay (juce::Graphics&, juce::Rectangle<float>);     // curves, nodes, labels
+    void repaint() { overlayChanged = true; Component::repaint(); }
+    float bgRange = -1.0f, bgScale = 0.0f, bgPixels = 0.0f;
+    sq::DeskStyle desk = sq::DeskStyle::Digital;   // gives the colours of the graph
 
     static constexpr double fMin = 10.0, fMax = 30000.0;
-    static constexpr float specTop = 0.0f;
-    static constexpr float meterWidth = 20.0f;
+    static constexpr float specTop = 0.0163f, specHeight = 0.895f;      // 0 dB and the range of the analyzer
 };

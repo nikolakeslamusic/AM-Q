@@ -25,10 +25,8 @@ void EQBand::prepare (double sampleRate)
 
 void EQBand::resetStates() noexcept
 {
-    for (auto& stream : st)
-        for (auto& chan : stream)
-            for (auto& s : chan)
-                s.reset();
+    cur.st = {};
+    fadeLen = 0;
     detS[0].reset();
     detS[1].reset();
 }
@@ -59,65 +57,66 @@ LPBandSpec EQBand::getLPSpec() const noexcept
     return s;
 }
 
-void EQBand::filterMono (float* x, int n, std::array<BiquadState, kMaxSections>& s) noexcept
+void EQBand::filterStream (Voice& voice, float* L, float* R, int n, int si) const noexcept
 {
-    const int ns = sections.num;
+    auto& states = voice.st[(size_t) si];
+    const auto run = [&] (Stereo* x)
+    {
+        for (int k = 0; k < voice.num; ++k)
+            states[(size_t) k].process (x, n, voice.svf[(size_t) k]);
+    };
+    Stereo x[64];
+
+    if (target.ch == ChannelRoute::Mid || target.ch == ChannelRoute::Side)
+    {
+        const bool mid = target.ch == ChannelRoute::Mid;
+        double other[64];
+        for (int i = 0; i < n; ++i)
+        {
+            const double m = 0.5 * ((double) L[i] + (double) R[i]), s = 0.5 * ((double) L[i] - (double) R[i]);
+            x[i] = mid ? m : s;
+            other[i] = mid ? s : m;
+        }
+        run (x);
+        for (int i = 0; i < n; ++i)
+        {
+            const double y = x[i][0];
+            L[i] = (float) (y + other[i]);
+            R[i] = (float) (mid ? y - other[i] : other[i] - y);
+        }
+        return;
+    }
+
+    for (int i = 0; i < n; ++i) { x[i][0] = L[i]; x[i][1] = R[i]; }
+    run (x);
+    if (target.ch != ChannelRoute::Right) for (int i = 0; i < n; ++i) L[i] = (float) x[i][0];
+    if (target.ch != ChannelRoute::Left)  for (int i = 0; i < n; ++i) R[i] = (float) x[i][1];
+}
+
+void EQBand::render (float* L, float* R, int n, int si) noexcept
+{
+    if (fadeLen == 0)
+    {
+        filterStream (cur, L, R, n, si);
+        return;
+    }
+
+    float oldL[64], oldR[64];
+    std::copy (L, L + n, oldL);
+    std::copy (R, R + n, oldR);
+    filterStream (prev, oldL, oldR, n, si);
+    filterStream (cur, L, R, n, si);
+
     for (int i = 0; i < n; ++i)
     {
-        double v = x[i];
-        for (int k = 0; k < ns; ++k)
-            v = s[(size_t) k].process (v, sections.s[(size_t) k]);
-        x[i] = (float) v;
+        const float t = std::min (1.0f, (float) (fadePos + i) / (float) fadeLen);
+        const float g = t * t * (3.0f - 2.0f * t);
+        L[i] = oldL[i] + g * (L[i] - oldL[i]);
+        R[i] = oldR[i] + g * (R[i] - oldR[i]);
     }
 }
 
-void EQBand::filterStream (float* L, float* R, int n, int si) noexcept
-{
-    auto& stream = st[(size_t) si];
-    const int ns = sections.num;
-
-    switch (target.ch)
-    {
-        case ChannelRoute::Stereo:
-            filterMono (L, n, stream[0]);
-            filterMono (R, n, stream[1]);
-            break;
-
-        case ChannelRoute::Left:
-            filterMono (L, n, stream[0]);
-            break;
-
-        case ChannelRoute::Right:
-            filterMono (R, n, stream[1]);
-            break;
-
-        case ChannelRoute::Mid:
-            for (int i = 0; i < n; ++i)
-            {
-                double m = 0.5 * ((double) L[i] + (double) R[i]);
-                const double s = 0.5 * ((double) L[i] - (double) R[i]);
-                for (int k = 0; k < ns; ++k)
-                    m = stream[0][(size_t) k].process (m, sections.s[(size_t) k]);
-                L[i] = (float) (m + s);
-                R[i] = (float) (m - s);
-            }
-            break;
-
-        case ChannelRoute::Side:
-            for (int i = 0; i < n; ++i)
-            {
-                const double m = 0.5 * ((double) L[i] + (double) R[i]);
-                double s = 0.5 * ((double) L[i] - (double) R[i]);
-                for (int k = 0; k < ns; ++k)
-                    s = stream[0][(size_t) k].process (s, sections.s[(size_t) k]);
-                L[i] = (float) (m + s);
-                R[i] = (float) (m - s);
-            }
-            break;
-    }
-}
-
-void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool doFilter,
+void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool doFilter, bool split,
                       const float* scL, const float* scR) noexcept
 {
     const BandParams& p = target;
@@ -155,10 +154,25 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
     }
 
     // ---- parameter smoothing (per chunk) ----
-    const double k = 1.0 - std::exp (-(double) n / (fs * 0.012));
-    sFreq = std::exp (std::log (sFreq) + (std::log ((double) std::max (p.freq, 1.0f)) - std::log (sFreq)) * k);
-    sGain += ((double) p.gain - sGain) * k;
-    sQ = std::exp (std::log (sQ) + (std::log ((double) std::max (p.q, 0.001f)) - std::log (sQ)) * k);
+    // Small moves glide. A large jump or a new shape fades over from the previous filter:
+    // sweeping a steep filter across the spectrum would ring far above the signal.
+    const bool newShape = designedType >= 0 && ((int) p.type != designedType || p.slope != designedSlope);
+    const bool moving = std::abs (p.freq - sFreq) > 1.0e-7 * sFreq || std::abs (p.q - sQ) > 1.0e-7 * sQ;
+    const bool bigJump = (moving && (std::abs (std::log (p.freq / sFreq)) > 0.12 || std::abs (std::log (p.q / sQ)) > 0.25))
+                      || std::abs (p.gain - sGain) > 6.0;
+    const bool startFade = doFilter && fadeLen == 0 && designedType >= 0 && (newShape || bigJump);
+    const bool holdOld = doFilter && fadeLen > 0 && (newShape || bigJump);      // next fade starts when this one is done
+
+    if (moving || sGain != p.gain)
+    {
+        const double k = startFade ? 1.0 : holdOld ? 0.0 : 1.0 - std::exp (-(double) n / (fs * 0.012));
+        sGain += ((double) p.gain - sGain) * k;
+        if (moving)
+        {
+            sFreq = std::exp (std::log (sFreq) + (std::log ((double) std::max (p.freq, 1.0f)) - std::log (sFreq)) * k);
+            sQ = std::exp (std::log (sQ) + (std::log ((double) std::max (p.q, 0.001f)) - std::log (sQ)) * k);
+        }
+    }
 
     if (std::abs (sGain - p.gain) < 1.0e-4) sGain = p.gain;
 
@@ -218,9 +232,9 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
     // ---- coefficient update ----
     const double eg = sGain + dyn;
     const int tp = (int) p.type;
-    const bool structural = tp != designedType || p.slope != designedSlope;
+    const bool structural = tp != designedType || p.slope != designedSlope || startFade;
 
-    if (structural || std::abs (sFreq - dF) > dF * 1.0e-6 || std::abs (eg - dG) > 1.0e-3 || std::abs (sQ - dQ) > dQ * 1.0e-6)
+    if (! holdOld && (structural || std::abs (sFreq - dF) > dF * 1.0e-6 || std::abs (eg - dG) > 1.0e-3 || std::abs (sQ - dQ) > dQ * 1.0e-6))
     {
         FilterSpec spec;
         spec.type = p.type;
@@ -229,10 +243,20 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
         spec.q = sQ;
         spec.slopeIndex = p.slope;
 
-        sections = FilterDesign::design (spec, fs);
+        if (startFade)
+        {
+            prev = cur;
+            fadePos = 0;
+            fadeLen = (int) (fs * 0.02);
+        }
 
-        if (structural && designedType >= 0)
-            resetStates();
+        const SectionSet sections = FilterDesign::design (spec, fs);
+        cur.num = sections.num;
+        for (int i = 0; i < sections.num; ++i)
+            cur.svf[(size_t) i] = SvfCoeffs (sections.s[(size_t) i]);
+
+        if (structural)
+            cur.st = {};
 
         designedType = tp;
         designedSlope = p.slope;
@@ -243,13 +267,20 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
         return;
 
     if (p.pl != Placement::Sustain)
-        filterStream (tL, tR, n, 0);
-    if (p.pl != Placement::Transient)
-        filterStream (sL, sR, n, 1);
+        render (tL, tR, n, 0);
+    sustainTail = split ? (int) fs : std::max (0, sustainTail - n);
+    if (p.pl != Placement::Transient && sustainTail > 0)
+        render (sL, sR, n, 1);
+
+    if (fadeLen > 0 && (fadePos += n) >= fadeLen)
+        fadeLen = 0;
 
     // safety against blow-ups
-    if (! std::isfinite (st[0][0][0].z1) || ! std::isfinite (st[1][0][0].z1)
-        || ! std::isfinite (st[0][1][0].z1) || ! std::isfinite (st[1][1][0].z1))
-        resetStates();
+    for (const auto& stream : cur.st)
+        if (cur.num > 0 && ! std::isfinite (stream[(size_t) (cur.num - 1)].z1[0] + stream[(size_t) (cur.num - 1)].z1[1]))
+        {
+            resetStates();
+            return;
+        }
 }
 } // namespace sq

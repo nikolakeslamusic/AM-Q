@@ -1,5 +1,5 @@
 #include "ConsoleDrive.h"
-#include "FilterDesign.h"
+#include "DeskTables.h"
 #include <algorithm>
 #include <cmath>
 
@@ -7,352 +7,559 @@ namespace sq
 {
 namespace
 {
-    constexpr double kAtanK = kPi * 0.5;
-    constexpr double kLn2 = 0.69314718055994530942;
+    constexpr double kPiD = 3.14159265358979323846;
+    constexpr int kSub = 16;   // samples between two filter updates while the drive moves
 
-    inline double logCosh (double u) noexcept
-    {
-        const double a = std::abs (u);
-        return a + std::log1p (std::exp (-2.0 * a)) - kLn2;
-    }
+    // overload: detector and lift time constants; Abbey's slow low-pass: corners (Hz) and 1/Q
+    constexpr double detectTime = 0.0435, liftTime = 0.049, weightTime = 0.12;
+    constexpr double lagRate[] { 2.643, 4.891 }, lagDamp[] { 1.0 / 0.543, 1.0 / 0.7 };
 
-    // soft arctan curve with unity slope at 0: (2/pi) atan(pi/2 u)
-    inline double softAtan (double u) noexcept { return (2.0 / kPi) * std::atan (kAtanK * u); }
-    inline double softAtanSlope (double u) noexcept { return 1.0 / (1.0 + kAtanK * kAtanK * u * u); }
-    inline double softAtanInt (double u) noexcept
-    {
-        return (2.0 / kPi) * (u * std::atan (kAtanK * u) - std::log1p (kAtanK * kAtanK * u * u) / (2.0 * kAtanK));
-    }
+    // British E never gets louder than this (reached at Drive 11.65)
+    constexpr double britishCeiling = 2.073;
 
-    BiquadCoeffs section (FilterType t, double f, double g, double q, double fs, int slope = 1)
-    {
-        FilterSpec s;
-        s.type = t; s.freq = f; s.gainDB = g; s.q = q; s.slopeIndex = slope;
-        const auto set = FilterDesign::design (s, fs);
-        return set.num > 0 ? set.s[0] : BiquadCoeffs {};
-    }
+    constexpr int kMaxStep = kSub << 4;   // the same at the highest oversampling
+
+   #if defined (__clang__)
+    inline Stereo lower (Stereo a, Stereo b) noexcept  { return __builtin_elementwise_min (a, b); }
+    inline Stereo higher (Stereo a, Stereo b) noexcept { return __builtin_elementwise_max (a, b); }
+    inline Stereo size (Stereo a) noexcept             { return __builtin_elementwise_abs (a); }
+   #else
+    inline Stereo lower (Stereo a, Stereo b) noexcept  { a[0] = std::min (a[0], b[0]); a[1] = std::min (a[1], b[1]); return a; }
+    inline Stereo higher (Stereo a, Stereo b) noexcept { a[0] = std::max (a[0], b[0]); a[1] = std::max (a[1], b[1]); return a; }
+    inline Stereo size (Stereo a) noexcept             { a[0] = std::abs (a[0]); a[1] = std::abs (a[1]); return a; }
+   #endif
+
+    double lerp (double a, double b, double t) noexcept { return a + (b - a) * t; }
+
+    // in-between filter coefficient: geometric, so poles and zeros that cancel keep moving together
+    double between (double a, double b, double t) noexcept { return a * b > 0.0 ? a * std::pow (b / a, t) : lerp (a, b, t); }
 }
 
-void ConsoleDrive::prepare (double sampleRate)
+// ------------------------------------------------------------------ filter
+void ConsoleDrive::Filter::design (int c, const double* s, double rate) noexcept
+{
+    // bilinear transform; the wide top-end sections are matched at 14 kHz, the others at 0 Hz
+    constexpr double fm = 14000.0;
+    const double k = s[3] > 4.0e6 ? fm / std::tan (kPiD * fm / rate) : rate / kPiD;
+    const double kk = k * k, d = 1.0 / (kk + s[2] * k + s[3]);
+    b0[c] = (kk + s[0] * k + s[1]) * d;
+    b1[c] = 2.0 * (s[1] - kk) * d;
+    b2[c] = (kk - s[0] * k + s[1]) * d;
+    a1[c] = 2.0 * (s[3] - kk) * d;
+    a2[c] = (kk - s[2] * k + s[3]) * d;
+}
+
+// ------------------------------------------------------------------ without oversampling
+struct Fit { double b0, b1, b2, a1, a2; };
+
+static double analogLevel (const double* s, double hz) noexcept     // |H|^2 of a table section
+{
+    const double h = hz * hz, n = s[1] - h, m = s[3] - h;
+    return (n * n + s[0] * s[0] * h) / (m * m + s[2] * s[2] * h);
+}
+
+/** Best biquad at the project's own sample rate for a table section: many sections reach past half the sample rate,
+    where a transform would bend them. Tries a number of poles and zeros, keeps the one closest in level, above all up to 20 kHz. */
+static Fit fitSection (const double* s, double rate) noexcept
+{
+    constexpr double pi = kPiD;
+    constexpr int points = 14, all = 18;     // up to 20 kHz, and the rest above it
+    double x[all], y[all], want[all];     // sin^2 (w / 2) and what follows from it
+    const double top = std::min (20000.0, 0.455 * rate);
+    for (int i = 0; i < all; ++i)
+    {
+        const double hz = i < points ? top * (0.03 + 0.97 * i / (points - 1.0)) : top + (0.495 * rate - top) * (i - points + 1.0) / (all - points);
+        x[i] = std::pow (std::sin (pi * hz / rate), 2.0);
+        y[i] = 4.0 * x[i] * (1.0 - x[i]);
+        want[i] = analogLevel (s, hz);
+    }
+    const double above = rate > 60000.0 ? 0.05 : 0.1;     // how much the part above 20 kHz counts
+    Fit best {};
+    double bestError = 1.0e30;
+    auto consider = [&] (const Fit& f)
+    {
+        const double n0 = std::pow (f.b0 + f.b1 + f.b2, 2.0), n1 = std::pow (f.b0 - f.b1 + f.b2, 2.0), n2 = -4.0 * f.b0 * f.b2;
+        const double d0 = std::pow (1.0 + f.a1 + f.a2, 2.0),  d1 = std::pow (1.0 - f.a1 + f.a2, 2.0),  d2 = -4.0 * f.a2;
+        double worst = 0.0;
+        for (int i = 0; i < all && worst < bestError; ++i)
+            worst = std::max (worst, (i < points ? 1.0 : above) * std::abs (std::log ((n0 * (1.0 - x[i]) + n1 * x[i] + n2 * y[i]) / ((d0 * (1.0 - x[i]) + d1 * x[i] + d2 * y[i]) * want[i]))));
+        if (worst < bestError) { bestError = worst; best = f; }
+    };
+    auto bilinear = [&] (double fm)
+    {
+        const double k = fm / std::tan (pi * fm / rate), kk = k * k, d = 1.0 / (kk + s[2] * k + s[3]);
+        consider ({ (kk + s[0] * k + s[1]) * d, 2.0 * (s[1] - kk) * d, (kk - s[0] * k + s[1]) * d, 2.0 * (s[3] - kk) * d, (kk - s[2] * k + s[3]) * d });
+    };
+    // given poles; the zeros give the right level at 0 Hz and at two points above
+    auto matched = [&] (double p1, double p2)
+    {
+        const double d0 = std::pow (1.0 + p1 + p2, 2.0), d1 = std::pow (1.0 - p1 + p2, 2.0), d2 = -4.0 * p2, n0 = d0 * analogLevel (s, 0.0);
+        auto need = [&] (int i) { return want[i] * (d0 * (1.0 - x[i]) + d1 * x[i] + d2 * y[i]) - n0 * (1.0 - x[i]); };
+        for (int i : { 5, 9, 12 })
+            for (int j : { 12, 13, 14, 15, 16, 17 })
+            {
+                if (j <= i) continue;
+                const double ri = need (i), rj = need (j), det = x[i] * y[j] - x[j] * y[i];
+                const double n1 = (ri * y[j] - rj * y[i]) / det, n2 = (x[i] * rj - x[j] * ri) / det;
+                if (n1 < 0.0) continue;
+                const double r0 = std::sqrt (n0), r1 = std::sqrt (n1), sum = 0.5 * (r0 + r1), under = sum * sum + n2;
+                if (under < 0.0) continue;
+                const double b0 = 0.5 * (sum + std::sqrt (under));
+                if (b0 > 1.0e-9) consider ({ b0, 0.5 * (r0 - r1), -n2 / (4.0 * b0), p1, p2 });
+            }
+    };
+    for (double fm : { 20.0, 5000.0, 10000.0, 14000.0, 18000.0 }) bilinear (std::min (fm, 0.45 * rate));
+    const double t = 2.0 * pi / rate, half = 0.5 * s[2], root = half * half - s[3], e = std::exp (-half * t), w = std::sqrt (std::abs (root)) * t;
+    if (root >= 0.0 || w < 0.97 * pi) matched (-2.0 * e * (root < 0.0 ? std::cos (w) : std::cosh (w)), e * e);
+    if (std::sqrt (s[3]) > 0.3 * rate)     // poles near or above half the sample rate: the best ones that exist here
+        for (double angle : { 0.8, 0.9, 1.0 })
+            for (double r = 0.0; r < 0.96; r += angle == 1.0 ? 0.05 : 0.1) matched (-2.0 * r * std::cos (angle * pi), r * r);
+    return best;
+}
+
+static bool reachesHigh (const double* s) noexcept { return std::max (s[1], s[3]) > 4.0e6; }
+
+struct ConsoleDrive::BaseRate
+{
+    double rate = 0.0;
+    Fit fit[3][2][13][27] {};     // desk, channel, drive step, section in the order of design()
+
+    void prepare (double fs) noexcept
+    {
+        if (rate == fs) return;
+        rate = fs;
+        for (int m = 0; m < 3; ++m)
+            for (int c = 0; c < 2; ++c)
+                for (int d = 0; d < 13; ++d)
+                {
+                    int at = 0;
+                    auto all = [&] (const auto& sections)
+                    {
+                        for (const auto& s : sections)
+                        {
+                            if (s[3] > 0.0 && reachesHigh (s)) fit[m][c][d][at] = fitSection (s, fs);
+                            ++at;
+                        }
+                    };
+                    const auto& p = desk::tables[m][c][d];
+                    all (p.tone); all (p.voice); all (p.post); all (p.out); all (p.last);
+                    if (m == (int) DriveModel::Abbey && fs > 80000.0) all (desk::highRate[fs > 92000.0 ? 1 : 0][c][d]);
+                }
+    }
+};
+
+ConsoleDrive::ConsoleDrive() = default;
+ConsoleDrive::~ConsoleDrive() = default;
+
+/** K filters in series over a whole block. Two samples are worked out at once from the same old state (the biquad's
+    recursion written out one step further), so the processor does not have to wait for the previous sample. */
+template <int K>
+void ConsoleDrive::runGroup (Filter* f, Stereo* s, int n) noexcept
+{
+    struct Step { Stereo b0, e1, e2, d1, g1, g2, h1, a1, a2; } q[K];
+    Stereo z1[K], z2[K];
+    for (int k = 0; k < K; ++k)
+    {
+        const Stereo none = 0.0, a1 = none - f[k].a1, a2 = none - f[k].a2;
+        const Stereo e1 = f[k].b1 + a1 * f[k].b0, e2 = f[k].b2 + a2 * f[k].b0;
+        q[k] = { f[k].b0, e1, e2, e2 + a1 * e1, a1 * a1 + a2, a2 * e1, a2 * a1, a1, a2 };
+        z1[k] = f[k].z1;
+        z2[k] = f[k].z2;
+    }
+    int i = 0;
+    for (; i + 2 <= n; i += 2)
+    {
+        Stereo x0 = s[i], x1 = s[i + 1];
+        for (int k = 0; k < K; ++k)
+        {
+            const auto& c = q[k];
+            const Stereo u = z1[k], w = z2[k];
+            const Stereo y0 = c.b0 * x0 + u, y1 = (c.b0 * x1 + c.e1 * x0 + w) + c.a1 * u;
+            z1[k] = (c.e1 * x1 + c.d1 * x0) + c.a1 * w + c.g1 * u;
+            z2[k] = (c.e2 * x1 + c.g2 * x0) + c.a2 * w + c.h1 * u;
+            x0 = y0;
+            x1 = y1;
+        }
+        s[i] = x0;
+        s[i + 1] = x1;
+    }
+    for (; i < n; ++i)
+        for (int k = 0; k < K; ++k)
+        {
+            const Stereo x = s[i], u = z1[k];
+            s[i] = q[k].b0 * x + u;
+            z1[k] = q[k].e1 * x + q[k].a1 * u + z2[k];
+            z2[k] = q[k].e2 * x + q[k].a2 * u;
+        }
+    for (int k = 0; k < K; ++k) { f[k].z1 = z1[k]; f[k].z2 = z2[k]; }
+}
+
+void ConsoleDrive::run (Filter* f, int count, Stereo* s, int n) noexcept
+{
+    if (count == 5)      { runGroup<5> (f, s, n); return; }
+    for (; count > 4; count -= 4, f += 4) runGroup<4> (f, s, n);
+    if (count == 4)      runGroup<4> (f, s, n);
+    else if (count == 3) runGroup<3> (f, s, n);
+    else if (count == 2) runGroup<2> (f, s, n);
+    else if (count == 1) runGroup<1> (f, s, n);
+}
+
+// ------------------------------------------------------------------ setup
+int ConsoleDrive::stagesFor (int quality) const noexcept
+{
+    if (quality >= 3) return 0;
+    const int s = std::max (quality, 0) + 2;
+    return std::max (fs > 150000.0 ? 0 : 1, s - (fs > 150000.0 ? 2 : fs > 80000.0 ? 1 : 0));
+}
+
+void ConsoleDrive::prepare (double sampleRate, int maxBlock)
 {
     fs = sampleRate;
-    tapeEnvRel = std::exp (-1.0 / (0.05 * fs));
-    tapeLpBase = std::exp (-2.0 * kPi * std::min (30000.0, 0.45 * fs) / fs);
-    dcR = std::exp (-2.0 * kPi * 2.0 / fs);   // DC blocker at 2 Hz: no audible low-end loss
+    buffer.setSize (2, maxBlock);
+    if (baseRate == nullptr) baseRate = std::make_unique<BaseRate>();
+    if (fs < 150000.0) baseRate->prepare (fs);
+    for (int i = 0; i < (int) oversamplers.size(); ++i)
+    {
+        auto os = std::make_unique<Oversampler>();
+        for (int s = 0; s < i; ++s)
+        {
+            // first stage linear phase (the audible top end keeps its phase, as in the reference), the others are far above it
+            if (s <= 1) os->addLinearPhaseStage (s == 0 ? 0.06f : 0.25f, -95.0f);
+            else        os->addMinimumPhaseStage (0.12f, -100.0f);
+        }
+        os->prepare (maxBlock);
+        oversamplers[(size_t) i] = std::move (os);
+    }
+    wantedStages = 0;
+    fade = 0.0;
+    activate();
+}
+
+void ConsoleDrive::activate()
+{
+    model = wantedModel;
+    stages = wantedStages;
+    osFs = fs * (double) (1 << stages);
+    curDrive = driveDB;
+    curMix = mix;
+    curTrim = trim;
     designedDrive = -1.0;
+    warm = 0;
     reset();
 }
 
 void ConsoleDrive::reset()
 {
-    for (auto& c : ch)
+    auto clear = [] (Filter& f) { f.z1 = 0.0; f.z2 = 0.0; };
+    for (auto& f : tone)  clear (f);
+    for (auto& f : voice) clear (f);
+    for (auto& f : post)  clear (f);
+    for (auto& f : out)   clear (f);
+    for (auto& f : last)  clear (f);
+    for (auto& f : high96) clear (f);
+    lag[0] = lag[1] = lagV[0] = lagV[1] = 0.0;
+    for (int k = 0; k < 3; ++k) low[k] = high[k] = 0.0;
+    env1 = env2 = excess = bandLow = bandHigh = bandPower = fullPower = overload = 0.0;
+    tick = 0;
+    if (auto& os = oversamplers[(size_t) stages])
     {
-        for (auto& s : c.pre) s.reset();
-        for (auto& s : c.post) s.reset();
-        c.xPrev = c.fPrev = 0.0;
-        c.dcX = c.dcY = 0.0;
-        c.tapeEnv = 0.0;
-        c.tapeLp = 0.0;
+        os->reset();
+        const double latency = stages == 0 ? 0.0 : os->getLatencyInSamples();
+        const double pad = (std::ceil (latency) - latency) * (double) (1 << stages);
+        padSamples = std::max (0, (int) (pad - 0.5));
+        const double fraction = pad - padSamples;
+        padCoef = (1.0 - fraction) / (1.0 + fraction);
     }
+    padPos = 0;
+    padIn = padOut = 0.0;
+    for (auto& p : padLine) p = 0.0;
 }
 
-void ConsoleDrive::setParameters (DriveModel m, float dDB, float mx)
+void ConsoleDrive::setParameters (DriveModel m, bool on, float dDB, float tDB, float mx, int quality)
 {
-    if (m != model)
-    {
-        model = m;
-        reset();
-        designedDrive = -1.0;
-    }
-    driveDB = std::clamp (dDB, 0.0f, 24.0f);
-    mix = std::clamp (mx, 0.0f, 1.0f);
+    wantedModel = m;
+    wantedStages = stagesFor (quality);
+    enabled = on;
+    driveDB = std::clamp ((double) dDB, 0.0, 12.0);
+    trim = std::pow (10.0, 0.05 * std::clamp ((double) tDB, -12.0, 12.0));
+    mix = std::clamp ((double) mx, 0.0, 1.0);
+    if (isIdle() && enabled && (model != wantedModel || stages != wantedStages))
+        activate();
+}
+
+int ConsoleDrive::getLatencySamples() const noexcept
+{
+    if (! enabled && isIdle()) return 0;
+    return stages == 0 ? 0 : (int) std::ceil (oversamplers[(size_t) stages]->getLatencyInSamples());
 }
 
 void ConsoleDrive::design()
 {
-    const double t = std::clamp (curDriveDB / 24.0, 0.0, 1.0);
-    driveT = t;
-    preEq = SectionSet {};
-    postEq = SectionSet {};
+    const int i = std::min ((int) curDrive, 11);
+    const double t = curDrive - i;
+    const auto& desk = desk::tables[(int) model];
 
-    switch (model)
+    for (int c = 0; c < 2; ++c)
     {
-        case DriveModel::SSL:
-            // measured curve (Waves NLS, Spike, DRIVE 0..12) - no extra colour EQ
-            bias = 0.0;
-            break;
+        const auto& a = desk[c][i];
+        const auto& b = desk[c][i + 1];
+        auto set = [&] (Filter& f, const double* p, const double* q)
+        {
+            double s[4];
+            for (int k = 0; k < 4; ++k) s[k] = between (p[k], q[k], t);
+            f.design (c, s, osFs);
+        };
+        int first = 0;     // number of the group's first section in the fitted table
+        auto setAll = [&] (auto& filters, const auto& p, const auto& q)
+        {
+            int used = 0;
+            for (; used < (int) filters.size() && p[used][3] > 0.0; ++used)
+            {
+                auto& f = filters[(size_t) used];
+                if (stages == 0 && fs < 150000.0 && reachesHigh (p[used]) && reachesHigh (q[used]))
+                {
+                    const auto& u = baseRate->fit[(int) model][c][i][first + used];
+                    const auto& w = baseRate->fit[(int) model][c][i + 1][first + used];
+                    f.b0[c] = lerp (u.b0, w.b0, t);  f.b1[c] = lerp (u.b1, w.b1, t);  f.b2[c] = lerp (u.b2, w.b2, t);
+                    f.a1[c] = lerp (u.a1, w.a1, t);  f.a2[c] = lerp (u.a2, w.a2, t);
+                }
+                else set (f, p[used], q[used]);
+            }
+            first += (int) filters.size();
+            return used;
+        };
+        numTone  = setAll (tone,  a.tone,  b.tone);
+        numVoice = setAll (voice, a.voice, b.voice);
+        numPost  = setAll (post,  a.post,  b.post);
+        numOut   = setAll (out,   a.out,   b.out);
+        numLast  = setAll (last,  a.last,  b.last);
+        numHigh  = 0;
+        if (model == DriveModel::Abbey && fs > 80000.0)
+        {
+            const auto& extra = desk::highRate[fs > 92000.0 ? 1 : 0][c];
+            numHigh = setAll (high96, extra[i], extra[i + 1]);
+        }
 
-        case DriveModel::Neve:
-            // measured curve (Scheps 73, LINE mode) - no extra colour EQ: the reference keeps
-            // its harmonic levels when its EQ is moved, the EQ sits after the preamp
-            bias = 0.0;
-            break;
-
-        case DriveModel::EMI:
-            // measured curve (Waves NLS, Mike, DRIVE 0..12) - no extra colour EQ
-            bias = 0.0;
-            break;
-
-        case DriveModel::Tape:
-            // symmetric magnetic saturation -> mostly 3rd (+5th), pre/de-emphasis HF compression
-            bias = 0.015;
-            preEq.add  (section (FilterType::HighShelf, 3000.0,  5.0 * t, 0.7, fs));
-            postEq.add (section (FilterType::HighShelf, 3000.0, -5.0 * t, 0.7, fs));
-            postEq.add (section (FilterType::Bell, 65.0, 2.0 * t, 1.0, fs));
-            postEq.add (section (FilterType::HighCut, std::min (22000.0 - 9000.0 * t, 0.45 * fs), 0.0, 0.7071, fs, 0));
-            break;
+        auto level = [t] (double p, double q) { return p * std::pow (q / p, t); };   // dB-linear, like the reference
+        gain[c]      = level (a.gain, b.gain);
+        voiceGain[c] = level (a.voiceGain, b.voiceGain);
+        even[c]      = level (a.even, b.even);
+        odd[c]       = level (a.odd, b.odd);
+        linear[c]    = between (a.linear, b.linear, t);
+        outGain[c]   = level (a.outGain, b.outGain);
+        clipPos[c]   = level (a.clipPos, b.clipPos);
+        clipNeg[c]   = level (a.clipNeg, b.clipNeg);
+        if (model == DriveModel::British) clipNeg[c] = std::min (clipNeg[c], britishCeiling / outGain[c]);
+        evenLift[c]   = lerp (a.evenLift, b.evenLift, t);
+        oddLift[c]    = lerp (a.oddLift, b.oddLift, t);
+        linearLift[c] = lerp (a.linearLift, b.linearLift, t);
+        outLift[c]    = lerp (a.outLift, b.outLift, t);
+        if (model != DriveModel::ClassA)
+        {
+            auto onePole = [&] (double p, double q) { return 1.0 - std::exp (-2.0 * kPiD * level (p, q) / osFs); };
+            weightLow[c]   = onePole (a.weightLow, b.weightLow);
+            weightHigh[c]  = onePole (a.weightHigh, b.weightHigh);
+        }
+        if (model == DriveModel::Abbey) bias[c] = level (a.bias, b.bias);
+        if (model == DriveModel::British)
+        {
+            liftKnee[c]    = level (a.liftKnee, b.liftKnee);
+            liftPower[c]   = lerp (a.liftPower, b.liftPower, t);
+            detectHigh[c]  = 1.0 - std::exp (-2.0 * kPiD * level (a.detectHigh, b.detectHigh) / osFs);
+            detectScale[c] = 1.0 / std::sqrt (clipPos[c] * clipNeg[c]);
+        }
     }
 
-    // value of the curve at the bias point (removed so silence stays silent)
-    if (model == DriveModel::SSL) bias = 0.0;
-    biasOut = (model == DriveModel::EMI) ? softAtan (bias) : std::tanh (bias);
-
-    designedDrive = curDriveDB;
-    designedModel = model;
-}
-
-// SSL ("British E"): soft rational curve fitted to PluginDoctor measurements of a
-// 4000 E console emulation (117 Hz sine, black-box input/output only):
-//   -10.3 dBFS : H2 -84.7 dBc, H3 -67.4 dBc (THD ~0.045 %)
-//   +20 dBFS   : THD ~ -34 dB (~2 %)  -> harmonics plateau instead of hard clipping
-//   f(x) = x - a x^3 / (1 + b x^2) + c x^2 / (1 + b x^2)
-// mostly 3rd harmonic with a trace of 2nd; never clips, gain tends to (1 - a/b) ~ 0.81.
-static constexpr double kSslA = 0.017894, kSslB = 0.095757, kSslC = 0.0003741;
-
-// Spike (Waves NLS, DRIVE 0..12): mostly even harmonics (soft |x| term) whose amount
-// grows with drive, plus a small odd u|u| term; the level into the stage rises 0.53 dB/unit
-static constexpr double kSpikeE = 0.0556416, kSpikeK = 0.0491448, kSpikeKo = 0.0244183,
-                        kSpikeA = 1.0131906, kSpikeB = 0.4212781, kSpikeG = 0.53;
-static inline double sslShape (double x, double m, double mo) noexcept
-{
-    return x + m * (std::sqrt (x * x + kSpikeE * kSpikeE) - kSpikeE) + mo * x * std::abs (x);
-}
-
-static inline double sslSlope (double x) noexcept
-{
-    const double x2 = x * x, d = 1.0 + kSslB * x2;
-    return 1.0 - kSslA * (3.0 * x2 + kSslB * x2 * x2) / (d * d) + kSslC * 2.0 * x / (d * d);
-}
-
-static inline double sslInt (double x) noexcept
-{
-    const double x2 = x * x, sb = std::sqrt (kSslB);
-    return 0.5 * x2
-         - kSslA * (x2 / (2.0 * kSslB) - std::log1p (kSslB * x2) / (2.0 * kSslB * kSslB))
-         + kSslC * (x / kSslB - std::atan (sb * x) / (kSslB * sb));
-}
-
-// Class A 73: curve fitted to PluginDoctor measurements of a 1073-style preamp in LINE mode
-// (117 Hz, -17.3 dBFS, LINE -10 / -15 / -20):
-//   H2 -87.6 / -77.7 / -67.8 dBc, H3 -96.7 / -86.7 / -78.0 dBc, H4 -104 / -93 / -84 dBc
-// -> 2nd harmonic dominant, every harmonic rises ~2 dB per dB of gain, long even tail.
-//   f(x) = x + e x^2|x| + o x^3 + q x^4|x|   (fit error < 1 dB)
-// Our Drive 0 dB ~ LINE -10, Drive +10 dB ~ LINE -20 (at -17 dBFS in).
-static constexpr double kNeveE = 0.0043746, kNeveO = 0.00297127, kNeveQ = 0.00037977, kNeveLim = 2.5;
-
-static inline double neveRaw (double x) noexcept
-{
-    const double a = std::abs (x), x2 = x * x;
-    return x + kNeveE * x2 * a + kNeveO * x2 * x + kNeveQ * x2 * x2 * a;
-}
-
-static inline double neveShape (double x) noexcept
-{
-    // beyond the measured range: odd part continues linearly, even part holds (no runaway)
-    const double a = std::abs (x);
-    if (a <= kNeveLim) return neveRaw (x);
-    const double l = kNeveLim, l2 = l * l;
-    const double oddLim = l + kNeveO * l2 * l, oddSlope = 1.0 + 3.0 * kNeveO * l2;
-    const double evenLim = kNeveE * l2 * l + kNeveQ * l2 * l2 * l;
-    return std::copysign (oddLim + (a - l) * oddSlope, x) + evenLim;
-}
-
-// Abbey 12345: fitted to PluginDoctor measurements of a summing-console emulation
-// (Waves NLS, DRIVE 0..12, 117 Hz, -17.3 dBFS):
-//   DRIVE 0: H2 -83 / H3 -74 / H5 -100 dBc ... DRIVE 12: H2 -54 / H3 -45 / H5 -70 dBc
-// -> 3rd harmonic dominant, H2 ~9 dB below, all harmonics rise together with a long tail:
-//   a homogeneous (power-law) curve  f(x) = x + ao sign(x)|x|^p + ae |x|^p, p = 3.4
-// Our Drive 0..10 dB ~ NLS DRIVE 0..~10. Beyond |x| = 1.5 the curve continues linearly.
-static constexpr double kEmiP = 3.4, kEmiAo = 0.0873578, kEmiAe = 0.0164929, kEmiLim = 1.5;
-
-static inline double emiRaw (double x) noexcept
-{
-    const double a = std::abs (x), ap = std::pow (a, kEmiP);
-    return x + kEmiAo * std::copysign (ap, x) + kEmiAe * ap;
-}
-
-static inline double emiShape (double x) noexcept
-{
-    const double a = std::abs (x);
-    if (a <= kEmiLim) return emiRaw (x);
-    const double lp = std::pow (kEmiLim, kEmiP);
-    const double oddLim = kEmiLim + kEmiAo * lp, oddSlope = 1.0 + kEmiAo * kEmiP * lp / kEmiLim;
-    return std::copysign (oddLim + (a - kEmiLim) * oddSlope, x) + kEmiAe * lp;
-}
-
-double ConsoleDrive::shape (double x) const noexcept
-{
-    if (model == DriveModel::EMI)
-        return emiShape (x);
-
-    if (model == DriveModel::Neve)
-        return neveShape (x);
-
-    if (model == DriveModel::SSL)
-        return sslShape (x, sslM, sslMo);
-
-    if (model == DriveModel::EMI)
-        return (softAtan (x + bias) - biasOut) / softAtanSlope (bias);
-
-    const double th = std::tanh (bias);
-    return (std::tanh (x + bias) - th) / (1.0 - th * th);
-}
-
-double ConsoleDrive::slope (double x) const noexcept
-{
-    if (model == DriveModel::SSL)
-        return sslSlope (x);
-
-    if (model == DriveModel::EMI)
-        return softAtanSlope (x + bias) / softAtanSlope (bias);
-
-    const double th = std::tanh (bias), t = std::tanh (x + bias);
-    return (1.0 - t * t) / (1.0 - th * th);
-}
-
-double ConsoleDrive::antiderivative (double x) const noexcept
-{
-    if (model == DriveModel::SSL)
-        return sslInt (x);
-
-    if (model == DriveModel::EMI)
-        return (softAtanInt (x + bias) - biasOut * x) / softAtanSlope (bias);
-
-    const double th = std::tanh (bias);
-    return (logCosh (x + bias) - th * x) / (1.0 - th * th);
-}
-
-double ConsoleDrive::processSample (double x, Channel& c) noexcept
-{
-    for (int k = 0; k < preEq.num; ++k)
-        x = c.pre[(size_t) k].process (x, preEq.s[(size_t) k]);
-
-    const double u = x * gainIn;
-    double y;
-    if (model == DriveModel::SSL || model == DriveModel::Neve || model == DriveModel::EMI)
+    if (model != DriveModel::ClassA)
     {
-        // the measured curves are gentle enough that aliasing is negligible: shape directly
-        // (no ADAA correction term, which would add harmonics of its own)
-        y = shape (u);
-        c.xPrev = u;
-        c.fPrev = antiderivative (u);
+        detectCoef = 1.0 - std::exp (-1.0 / (detectTime * osFs));
+        liftCoef = 1.0 - std::exp (-1.0 / (liftTime * osFs));
+        for (int k = 0; k < 2; ++k) lagCoef[k] = 2.0 * kPiD * lagRate[k] / osFs;
+        weightCoef = 1.0 - std::exp (-1.0 / (weightTime * osFs));
+    }
+    designedDrive = curDrive;
+}
+
+// ------------------------------------------------------------------ audio
+template <DriveModel desk>
+void ConsoleDrive::render (Stereo* s, int n) noexcept
+{
+    constexpr bool classA = desk == DriveModel::ClassA, abbey = desk == DriveModel::Abbey, british = ! classA && ! abbey;
+    Stereo y[kMaxStep], v[kMaxStep], push[kMaxStep];   // push: what the overload detector sends to the curve
+
+    for (int i = 0; i < n; ++i) y[i] = s[i] * gain;
+    run (tone.data(), numTone, y, n);
+
+    const Stereo top = clipPos, bottom = Stereo (0.0) - clipNeg;
+    if constexpr (classA)
+        for (int i = 0; i < n; ++i) y[i] = lower (higher (y[i], bottom), top);
+    else if constexpr (abbey)
+    {
+        // what the clipper cuts off reaches the saturation curve through a slow low-pass and pushes it off centre
+        // (less so when the signal sits outside the middle of the spectrum)
+        const Stereo cl = weightLow, ch = weightHigh, cw = weightCoef;
+        Stereo l0 = low[0], l1 = low[1], l2 = low[2], h0 = high[0], h1 = high[1], h2 = high[2], bp = bandPower, fp = fullPower, o = overload;
+        const Stereo k0 = lagCoef[0], k1 = lagCoef[1], d0 = 1.0 - lagDamp[0] * lagCoef[0], d1 = 1.0 - lagDamp[1] * lagCoef[1];
+        Stereo g0 = lag[0], g1 = lag[1], v0 = lagV[0], v1 = lagV[1];
+        for (int i = 0; i < n; ++i)
+        {
+            const Stereo z = lower (higher (y[i], bottom), top);
+            l0 += (z - l0) * cl;   h0 += (z - l0 - h0) * ch;
+            l1 += (h0 - l1) * cl;  h1 += (h0 - l1 - h1) * ch;
+            l2 += (h1 - l2) * cl;  h2 += (h1 - l2 - h2) * ch;
+            bp += (h2 * h2 - bp) * cw;
+            fp += (z * z - fp) * cw;
+            if (tick == 0)
+                for (int c = 0; c < 2; ++c) o[c] = std::cbrt (std::sqrt (bp[c] / (fp[c] + 1.0e-20)));
+            tick = (tick + 1) & 15;
+
+            v0 = (v0 * d0 + (z - y[i]) * o * k0) - g0 * k0;
+            g0 += v0 * k0;
+            v1 = (v1 * d1 + g0 * k1) - g1 * k1;
+            g1 += v1 * k1;
+            push[i] = g1;
+            y[i] = z;
+        }
+        low[0] = l0; low[1] = l1; low[2] = l2; high[0] = h0; high[1] = h1; high[2] = h2; bandPower = bp; fullPower = fp; overload = o;
+        lag[0] = g0; lag[1] = g1; lagV[0] = v0; lagV[1] = v1;
     }
     else
     {
-    // 1st order anti-derivative anti-aliasing
-    const double F = antiderivative (u);
-    const double du = u - c.xPrev;
-    const double mid = 0.5 * (u + c.xPrev);
-    y = std::abs (du) > 1.0e-6 ? (F - c.fPrev) / du : shape (mid);
-    // ADAA behaves like a half-sample average: restore the linear part with a
-    // slope-weighted correction (exact in the linear region, vanishes when clipping)
-    double w = slope (mid);
-    w *= w; w *= w; w *= w;   // ^8: keep the correction out of the knee to preserve anti-aliasing
-    y += w * 0.5 * du;
-    c.xPrev = u;
-    c.fPrev = F;
+        // overload detector: what the clipper cuts off, weighted by where the signal sits in the spectrum
+        const Stereo cl = weightLow, ch = weightHigh, cd = detectHigh, k = detectCoef, kl = liftCoef;
+        Stereo bl = bandLow, bh = bandHigh, bp = bandPower, fp = fullPower, ex = excess, e1 = env1, e2 = env2, o = overload;
+        for (int i = 0; i < n; ++i)
+        {
+            const Stereo z = lower (higher (y[i], bottom), top);
+            bl += (z - bl) * cl;
+            bh += (z - bl - bh) * ch;
+            bp += (bh * bh - bp) * k;
+            fp += (z * z - fp) * k;
+            ex += (y[i] - z - ex) * cd;
+            e1 += (size (ex) * detectScale - e1) * k;
+            if (tick == 0)
+                for (int c = 0; c < 2; ++c)
+                {
+                    const double e = e1[c] > 1.0e-7 ? std::pow (e1[c], liftPower[c]) : 0.0;
+                    o[c] = e / (e + liftKnee[c]) * std::sqrt (bp[c] / (fp[c] + 1.0e-20));
+                }
+            tick = (tick + 1) & 15;
+            e2 += (o - e2) * kl;
+            push[i] = e2;
+            y[i] = z;
+        }
+        bandLow = bl; bandHigh = bh; bandPower = bp; fullPower = fp; excess = ex; env1 = e1; env2 = e2; overload = o;
     }
-    y *= makeup;
 
-    if (model == DriveModel::Tape)
+    const Stereo one = 1.0;
+    for (int i = 0; i < n; ++i) v[i] = (classA ? s[i] : y[i]) * voiceGain;
+    run (voice.data(), numVoice, v, n);
+    for (int i = 0; i < n; ++i)
     {
-        // high-level HF saturation: the louder the tape is driven, the more top it loses
-        c.tapeEnv = std::max (std::abs (u), c.tapeEnv * tapeEnvRel);
-        const double sat = std::clamp ((c.tapeEnv - 0.7) * 0.4, 0.0, 0.35);
-        const double a = driveT * (tapeLpBase + (1.0 - tapeLpBase) * sat);   // more smoothing when hot, none at 0 drive
-        c.tapeLp += (1.0 - a) * (y - c.tapeLp);
-        y = c.tapeLp;
+        Stereo x = v[i], e = even, o = odd, l = linear;
+        if constexpr (abbey) x += bias * push[i];
+        if constexpr (british)
+        {
+            e = e * (one + evenLift * push[i]);
+            o = o * (one + oddLift * push[i]);
+            l += linearLift * push[i];
+        }
+        const Stereo a = size (x);
+        v[i] = a / (one + a) * (e * a + o * x) + l * x;
     }
+    run (post.data(), numPost, v, n);
 
-    for (int k = 0; k < postEq.num; ++k)
-        y = c.post[(size_t) k].process (y, postEq.s[(size_t) k]);
+    run (out.data(), numOut, y, n);
+    if constexpr (abbey) run (high96.data(), numHigh, y, n);
+    for (int i = 0; i < n; ++i)
+    {
+        Stereo g = outGain;
+        if constexpr (british) g = g * (one + outLift * push[i]);
+        y[i] = y[i] * g + v[i];
+    }
+    if constexpr (abbey) run (last.data(), numLast, y, n);
 
-    // DC blocker (asymmetric curves generate DC)
-    const double dc = y - c.dcX + dcR * c.dcY;
-    c.dcX = y;
-    c.dcY = dc;
-    return dc;
+    const Stereo wet = curMix;
+    for (int i = 0; i < n; ++i) s[i] += wet * (y[i] - s[i]);
+}
+
+void ConsoleDrive::processCore (Stereo* s, int n) noexcept
+{
+    const int step = kSub << stages;
+    const double k = 1.0 - std::exp (-(double) kSub / (fs * 0.02));
+    for (int off = 0; off < n; off += step)
+    {
+        const int len = std::min (step, n - off);
+        curDrive += (driveDB - curDrive) * k;
+        if (std::abs (curDrive - driveDB) < 0.002) curDrive = driveDB;
+        curMix += (mix - curMix) * k;
+        if (std::abs (curMix - mix) < 0.0005) curMix = mix;
+        if (curDrive != designedDrive) design();
+
+        if (model == DriveModel::British)       render<DriveModel::British>  (s + off, len);
+        else if (model == DriveModel::ClassA) render<DriveModel::ClassA> (s + off, len);
+        else                                render<DriveModel::Abbey>  (s + off, len);
+    }
 }
 
 void ConsoleDrive::process (float* L, float* R, int n) noexcept
 {
-    if (driveDB <= 0.001f && curDriveDB <= 0.001)
+    const bool pending = model != wantedModel || stages != wantedStages;
+    const double target = enabled && ! pending ? 1.0 : 0.0;
+    peak[0] = peak[1] = 0.0f;
+    if (isIdle() && target <= 0.0)
     {
-        if (curDriveDB != 0.0) { curDriveDB = 0.0; reset(); }
+        warm = 0;
         return;
     }
 
-    const double k = 1.0 - std::exp (-(double) n / (fs * 0.03));
-    curDriveDB += ((double) driveDB - curDriveDB) * k;
-    if (std::abs (curDriveDB - driveDB) < 0.01) curDriveDB = driveDB;
+    double* d[2] = { buffer.getWritePointer (0), buffer.getWritePointer (1) };
+    for (int i = 0; i < n; ++i) { d[0][i] = L[i]; d[1][i] = R[i]; }
 
-    if (std::abs (curDriveDB - designedDrive) > 0.05 || designedModel != model)
-        design();
+    auto& os = *oversamplers[(size_t) stages];
+    Stereo* up = os.processUp (d[0], d[1], n);
+    const int count = n << stages;
+    processCore (up, count);
 
-    gainIn = std::pow (10.0, curDriveDB / 20.0);
-    if (model == DriveModel::SSL)
+    // pad the latency to whole samples up here, where it leaves the phase of the top end alone
+    if (stages > 0)
     {
-        gainIn = std::pow (10.0, kSpikeG * curDriveDB / 20.0);
-        sslM   = kSpikeK  * std::pow (10.0, kSpikeA * curDriveDB / 20.0);
-        sslMo  = kSpikeKo * std::pow (10.0, kSpikeB * curDriveDB / 20.0);
-    }
-    if (! compensate)
-        // input-gain behaviour, same level rise for every desk: +0.53 dB per drive dB (as measured on NLS)
-        makeup = (model == DriveModel::SSL) ? 1.0 : std::pow (10.0, -0.47 * curDriveDB / 20.0);
-    else
-    {
-        // level-matched at every input level: the fundamental gain of the curve is measured for
-        // a sine at 24 levels (-42..+4 dBFS) and the inverse is applied from a peak envelope,
-        // so every desk stays at unity level (only the harmonics differ)
-        if (std::abs (curDriveDB - tableDrive) > 0.05 || tableModel != model)
+        const Stereo k = padCoef;
+        Stereo in = padIn, out = padOut;
+        int pos = padPos;
+        for (int i = 0; i < count; ++i)
         {
-            for (int t = 0; t < kTableN; ++t)
-            {
-                const double a = std::pow (10.0, (kTableLo + 2.0 * t) / 20.0);
-                double re = 0.0, im = 0.0;
-                for (int j = 0; j < 64; ++j)
-                {
-                    const double ph = 2.0 * kPi * (j + 0.5) / 64.0;
-                    const double y = shape (gainIn * a * std::sin (ph));
-                    re += y * std::sin (ph); im += y * std::cos (ph);
-                }
-                const double fund = std::sqrt (re * re + im * im) / 32.0;
-                makeupTable[(size_t) t] = fund > 1.0e-12 ? a / fund : 1.0;
-            }
-            tableDrive = curDriveDB;
-            tableModel = model;
+            padLine[(size_t) pos] = up[i];
+            const Stereo x = padLine[(size_t) ((pos - padSamples) & 31)];
+            pos = (pos + 1) & 31;
+            out = (k * x + in) - k * out;
+            in = x;
+            up[i] = out;
         }
-        double peak = 0.0;
-        for (int i = 0; i < n; ++i) peak = std::max (peak, (double) std::max (std::abs (L[i]), std::abs (R[i])));
-        const double rel = std::exp (-(double) n / (fs * 0.25));
-        env = std::max (peak, env * rel);
-        const double pos = std::clamp ((20.0 * std::log10 (std::max (env, 1.0e-6)) - kTableLo) / 2.0, 0.0, (double) (kTableN - 1));
-        const int i0 = std::min ((int) pos, kTableN - 2);
-        makeupTarget = makeupTable[(size_t) i0] + (makeupTable[(size_t) i0 + 1] - makeupTable[(size_t) i0]) * (pos - i0);
+        padIn = in; padOut = out; padPos = pos;
     }
-    const double wet = mix, dry = 1.0 - mix;
-    const double m0 = compensate ? makeup : makeup, m1 = compensate ? makeupTarget : makeup;
+    os.processDown (d[0], d[1], n);
 
+    const double inc = 1.0 / (fs * 0.015);   // 15 ms fade in / out: no clicks when switching
+    const int settle = (int) (fs * 0.01);     // the filters start from zero: let them settle first
+    const double glide = 1.0 - std::exp (-1.0 / (fs * 0.02));
     for (int i = 0; i < n; ++i)
     {
-        makeup = m0 + (m1 - m0) * (double) (i + 1) / (double) n;   // ramp: no zipper noise
-        const double l = L[i], r = R[i];
-        L[i] = (float) (dry * l + wet * processSample (l, ch[0]));
-        R[i] = (float) (dry * r + wet * processSample (r, ch[1]));
+        curTrim += (trim - curTrim) * glide;
+        if (isIdle())
+        {
+            if (target <= 0.0) { warm = 0; continue; }
+            if (warm < settle) { ++warm; continue; }
+        }
+        fade = target > fade ? std::min (target, fade + inc) : std::max (target, fade - inc);
+        const double g = fade * fade * (3.0 - 2.0 * fade);
+        L[i] = (float) (L[i] + g * (d[0][i] * curTrim - L[i]));
+        R[i] = (float) (R[i] + g * (d[1][i] * curTrim - R[i]));
+        peak[0] = std::max (peak[0], std::abs (L[i]));
+        peak[1] = std::max (peak[1], std::abs (R[i]));
     }
 
-    for (auto& c : ch)
-        if (! std::isfinite (c.dcY) || ! std::isfinite (c.fPrev))
-            reset();
+    if (n > 0 && ! (std::isfinite (d[0][n - 1]) && std::isfinite (d[1][n - 1])))
+        reset();
 }
 } // namespace sq

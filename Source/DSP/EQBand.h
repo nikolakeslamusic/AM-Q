@@ -51,8 +51,9 @@ public:
     const BandParams& getTarget() const noexcept { return target; }
 
     /** Processes one short chunk (<= 64 samples) in place.
-        If doFilter is false only smoothing + detection run (linear phase mode). */
-    void process (float* tL, float* tR, float* sL, float* sR, int n, bool doFilter,
+        If doFilter is false only smoothing + detection run (linear phase mode).
+        split: the sustain stream carries signal (T/S split on). */
+    void process (float* tL, float* tR, float* sL, float* sR, int n, bool doFilter, bool split,
                   const float* scL = nullptr, const float* scR = nullptr) noexcept;
 
     float getDynamicGainOffset() const noexcept { return dynOffset.load (std::memory_order_relaxed); }
@@ -60,8 +61,18 @@ public:
 
 private:
     void resetStates() noexcept;
-    void filterMono (float* x, int n, std::array<BiquadState, kMaxSections>& st) noexcept;
-    void filterStream (float* L, float* R, int n, int streamIndex) noexcept;
+
+    /** One complete filter: coefficients and the states of both streams and channels. */
+    struct Voice
+    {
+        int num = 0;
+        std::array<SvfCoeffs, kMaxSections> svf {};
+        // [stream: 0 transient, 1 sustain][section]
+        std::array<std::array<SvfState, kMaxSections>, 2> st {};
+    };
+
+    void filterStream (Voice& voice, float* L, float* R, int n, int si) const noexcept;
+    void render (float* L, float* R, int n, int si) noexcept;
 
     double fs = 44100.0;
     BandParams target;
@@ -73,10 +84,10 @@ private:
 
     int designedType = -1, designedSlope = -1;
     double dF = -1.0, dG = 1.0e9, dQ = -1.0;
-    SectionSet sections;
-
-    // [stream: 0 transient, 1 sustain][channel][section]
-    std::array<std::array<std::array<BiquadState, kMaxSections>, 2>, 2> st {};
+    // a large jump or a new shape crossfades from the previous filter instead of gliding
+    Voice cur, prev;
+    int fadePos = 0, fadeLen = 0;
+    int sustainTail = 0;    // samples left to ring out after the split was switched off
 
     // dynamic detector
     BiquadCoeffs detC;

@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "PresetLibrary.h"
 
 using namespace sq;
 
@@ -9,6 +10,7 @@ StructQAudioProcessorEditor::StructQAudioProcessorEditor (StructQAudioProcessor&
 
     addAndMakeVisible (display);
     addChildComponent (panel);
+    addAndMakeVisible (meter);
 
     display.onSelectionChanged = [this] (int) { positionPanel (false); };
     panel.onDelete = [this] { display.deleteBand (panel.getBand()); };
@@ -19,76 +21,100 @@ StructQAudioProcessorEditor::StructQAudioProcessorEditor (StructQAudioProcessor&
     // ---------------- header
     undoBtn.onClick = [this] { proc.undoManager.undo(); };
     redoBtn.onClick = [this] { proc.undoManager.redo(); };
-    for (auto* b : { &undoBtn, &redoBtn, &copyBtn })
-        addAndMakeVisible (b);
+    undoBtn.setTooltip ("Undo");
+    redoBtn.setTooltip ("Redo");
 
     aBtn.setTooltip ("Settings A");
     bBtn.setTooltip ("Settings B");
-    aBtn.onClick = [this] { proc.switchToSlot (0); updateABButtons(); };
-    bBtn.onClick = [this] { proc.switchToSlot (1); updateABButtons(); };
-    copyBtn.onClick = [this] { proc.copyCurrentToOtherSlot(); };
-    for (auto* b : { &aBtn, &bBtn })
-    {
-        b->getProperties().set ("flat", true);
+    aBtn.onClick = [this] { if (proc.getCurrentSlot() != 0) proc.undoManager.switchSlot(); };
+    bBtn.onClick = [this] { if (proc.getCurrentSlot() != 1) proc.undoManager.switchSlot(); };
+    copyBtn.onClick = [this] { proc.undoManager.copyToOther(); };
+    for (auto* b : { &aBtn, &bBtn, &copyBtn, &undoBtn, &redoBtn })
         addAndMakeVisible (b);
-    }
+    addMouseListener (this, true);     // hears the wheel over every control
     updateABButtons();
+
+    prevBtn.setButtonText (juce::String::fromUTF8 ("\xe2\x80\xb9"));
+    nextBtn.setButtonText (juce::String::fromUTF8 ("\xe2\x80\xba"));
+    prevBtn.setTooltip ("Previous preset");
+    nextBtn.setTooltip ("Next preset");
+    presetBtn.setTooltip ("Presets");
+    prevBtn.onClick = [this] { stepPreset (-1); };
+    nextBtn.onClick = [this] { stepPreset (1); };
+    presetBtn.onClick = [this] { showPresetMenu(); };
+    for (auto* b : { &prevBtn, &presetBtn, &nextBtn })
+        addAndMakeVisible (b);
 
     tsBtn.setClickingTogglesState (true);
     tsBtn.setTooltip ("Transient / Sustain split (extra mode). Off = normal EQ, no extra CPU");
     addAndMakeVisible (tsBtn);
     tsA = std::make_unique<ButtonAtt> (s, ID::tsOn, tsBtn);
 
-    setupKnob (sensSl, sensLb, "SENS", 50.0, 40);
-    setupKnob (smoothSl, smoothLb, "SMOOTH", 60.0, 44);
-    setupKnob (balSl, balLb, "BALANCE", 0.0, 48);
+    infoBtn.setTooltip ("About AM-Q");
+    infoBtn.onClick = [this] { infoBox.toFront (false); infoBox.setVisible (true); };
+    addAndMakeVisible (infoBtn);
+
+    setupKnob (sensSl, sensLb, "SENS", 50.0, 38);
+    setupKnob (smoothSl, smoothLb, "SMOOTH", 60.0, 46);
+    setupKnob (balSl, balLb, "BALANCE", 0.0, 60);
     sensSl.setTooltip ("Transient / Sustain split sensitivity");
     smoothSl.setTooltip ("Release time of the transient detector");
     balSl.setTooltip ("Output balance between transient and sustain parts");
     sensSl.setColour (juce::Slider::rotarySliderFillColourId, Colours::transient);
     smoothSl.setColour (juce::Slider::rotarySliderFillColourId, Colours::sustain);
     balSl.setColour (juce::Slider::rotarySliderFillColourId, Colours::transient);
+    balSl.getProperties().set (bipolar, true);
     sensA   = std::make_unique<SliderAtt> (s, ID::tsSens, sensSl);
     smoothA = std::make_unique<SliderAtt> (s, ID::tsSmooth, smoothSl);
     balA    = std::make_unique<SliderAtt> (s, ID::tsBalance, balSl);
 
     // ---------------- footer
-    driveBox.addItemList (driveTypeNames(), 1);
-    driveBox.setTooltip ("Desk model: colours the Analog EQ and the preamp, and sets the look");
-    addAndMakeVisible (driveBox);
-    driveTypeA = std::make_unique<ComboAtt> (s, ID::driveType, driveBox);
+    consoleBtn.setTooltip ("Console saturation. Off: clean digital EQ");
+    consoleBtn.getProperties().set ("arrow", true);
+    consoleBtn.onClick = [this] { showConsoleMenu(); };
+    addAndMakeVisible (consoleBtn);
 
-    analogBtn.setClickingTogglesState (true);
-    analogBtn.setTooltip ("Analog EQ: console colour in the EQ stage (selected desk model). Off = clean digital EQ. Independent of the preamp.");
-    addAndMakeVisible (analogBtn);
-    analogA = std::make_unique<ButtonAtt> (s, ID::analogEq, analogBtn);
+    for (auto* k : { &driveSl, &trimSl, &mixSl })
+    {
+        k->onDragStart = k->onType = [this] { proc.undoManager.beginMouseGesture(); };
+        addAndMakeVisible (k);
+    }
+    driveSl.getProperties().set (capColour, (juce::int64) 0xff7a5a3a);
+    trimSl.getProperties().set (capColour, (juce::int64) 0xffc9c3b2);
+    mixSl.getProperties().set (capColour, (juce::int64) 0xff35608a);
+    driveSl.setTooltip ("Console drive (0 = the desk's own colour). Double-click to type a value");
+    trimSl.setTooltip ("Console output level after the drive. Double-click to type a value");
+    mixSl.setTooltip ("Saturation dry / wet. Double-click to type a value");
+    driveA = std::make_unique<SliderAtt> (s, ID::driveAmt, driveSl);
+    trimA = std::make_unique<SliderAtt> (s, ID::driveTrim, trimSl);
+    addChildComponent (vu);
+    mixA = std::make_unique<SliderAtt> (s, ID::driveMix, mixSl);
+
+    osBox.addItem ("OS Off", 4);     // id = parameter value + 1 (Off came later, so it is the last value)
+    osBox.addItemList ({ "4x", "8x", "16x" }, 1);
+    osBox.setTooltip ("Oversampling of the saturation");
+    addAndMakeVisible (osBox);
+    osA = std::make_unique<juce::ParameterAttachment> (*s.getParameter (ID::satQuality), [this] (float v) { osBox.setSelectedId (juce::roundToInt (v) + 1, juce::dontSendNotification); }, s.undoManager);
+    osBox.onChange = [this] { osA->setValueAsCompleteGesture ((float) osBox.getSelectedId() - 1.0f); };
+    osA->sendInitialUpdate();
+
+    orderBtn.setClickingTogglesState (true);
+    orderBtn.getProperties().set ("noLight", true);
+    orderBtn.setTooltip ("Signal order: saturation in front of the EQ, or behind it");
+    addAndMakeVisible (orderBtn);
+    orderA = std::make_unique<ButtonAtt> (s, ID::satOrder, orderBtn);
 
     modeBox.addItemList ({ "Zero Latency", "Linear Phase" }, 1);
     modeBox.setTooltip ("Processing mode");
-    modeBox.getProperties().set ("flat", true);
     addAndMakeVisible (modeBox);
     modeA = std::make_unique<ComboAtt> (s, ID::phaseMode, modeBox);
 
-    preampLb.setText ("PREAMP", juce::dontSendNotification);
-    preampLb.setFont (uiFont (9.0f, true));
-    preampLb.setColour (juce::Label::textColourId, Colours::textDim);
-    preampLb.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (preampLb);
-    setupKnob (driveSl, driveLb, "DRIVE", 0.0, 46);
-    driveSl.setColour (juce::Slider::rotarySliderFillColourId, Colours::accent);
-    driveSl.setTooltip ("Preamp drive (selected desk model)");
-    driveA = std::make_unique<SliderAtt> (s, ID::driveAmt, driveSl);
-    setupKnob (mixSl, mixLb, "MIX", 100.0, 40);
-    mixSl.setColour (juce::Slider::rotarySliderFillColourId, juce::Colour (0xffd8c7a8));
-    mixA = std::make_unique<SliderAtt> (s, ID::driveMix, mixSl);
-    driveSl.setLookAndFeel (&preampLnf);
-    mixSl.setLookAndFeel (&preampLnf);
-
     anaBtn.onClick = [this] { showAnalyzerMenu(); };
     anaBtn.setTooltip ("Analyzer settings");
-    anaBtn.getProperties().set ("flat", true);
     addAndMakeVisible (anaBtn);
 
+    invBtn.setButtonText (juce::String::fromUTF8 ("\xc3\x98"));
+    invBtn.setTooltip ("Phase invert");
     for (auto* b : { &autoBtn, &invBtn })
     {
         b->setClickingTogglesState (true);
@@ -96,6 +122,11 @@ StructQAudioProcessorEditor::StructQAudioProcessorEditor (StructQAudioProcessor&
     }
     autoA = std::make_unique<ButtonAtt> (s, ID::autoGain, autoBtn);
     invA  = std::make_unique<ButtonAtt> (s, ID::invert, invBtn);
+
+    for (auto* c : { (juce::Component*) &osBox, (juce::Component*) &orderBtn, (juce::Component*) &modeBox, (juce::Component*) &anaBtn })
+        c->getProperties().set (onShelf, 1);
+    for (auto* c : { &consoleBtn, &autoBtn, &invBtn })
+        c->getProperties().set (onShelf, 2);
 
     scaleVal.setTooltip ("Gain scale: scales the gain of all bands (drag up / down)");
     scaleVal.setDoubleClickReturnValue (true, 100.0);
@@ -109,15 +140,22 @@ StructQAudioProcessorEditor::StructQAudioProcessorEditor (StructQAudioProcessor&
     addAndMakeVisible (outVal);
     outA = std::make_unique<SliderAtt> (s, ID::outGain, outVal);
 
+    // The window is redrawn as one piece whenever the graph or a meter moves. Controls that did not change are kept as pictures.
+    for (auto* c : getChildren())
+        if (c != &display && c != &meter && c != &vu)
+            c->setBufferedToImage (true);
+
+    addChildComponent (infoBox);
+
+    const int openW = proc.editorWidth.load(), openH = proc.editorHeight.load();     // the limits below already resize
     setResizable (true, true);
-    setResizeLimits (1180, 600, 2560, 1600);
-    setSize (juce::jlimit (1180, 2560, proc.editorWidth.load()), juce::jlimit (600, 1600, proc.editorHeight.load()));
+    setResizeLimits (1150, 600, 2560, 1600);        // smallest and largest window
+    setSize (juce::jlimit (1150, 2560, openW), juce::jlimit (600, 1600, openH));
 }
 
 StructQAudioProcessorEditor::~StructQAudioProcessorEditor()
 {
-    driveSl.setLookAndFeel (nullptr);
-    mixSl.setLookAndFeel (nullptr);
+    removeMouseListener (this);
     panel.setBand (-1);
     setLookAndFeel (nullptr);
 }
@@ -126,14 +164,14 @@ void StructQAudioProcessorEditor::setupKnob (juce::Slider& s, juce::Label& l, co
 {
     s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     s.setTextBoxStyle (juce::Slider::TextBoxRight, false, textW, 16);
-    s.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
+    s.setRotaryParameters (juce::MathConstants<float>::pi * 1.222f, juce::MathConstants<float>::pi * 2.778f, true);
     s.setMouseDragSensitivity (200);
     s.setDoubleClickReturnValue (true, def);
     s.onDragStart = [this] { proc.undoManager.beginMouseGesture(); };
     addAndMakeVisible (s);
     l.setText (text, juce::dontSendNotification);
-    l.setFont (uiFont (9.0f, true));
-    l.setColour (juce::Label::textColourId, Colours::textDim);
+    l.setFont (uiFont (10.5f).withExtraKerningFactor (0.05f));
+    l.setBorderSize (juce::BorderSize<int> (0));
     l.setJustificationType (juce::Justification::centredRight);
     l.setInterceptsMouseClicks (false, false);
     addAndMakeVisible (l);
@@ -149,9 +187,9 @@ void StructQAudioProcessorEditor::updateABButtons()
 
 void StructQAudioProcessorEditor::updateAnalyzerText()
 {
-    static const char* names[] = { "Off", "Pre", "Post", "Pre+Post", "Pre+Post+SC" };
+    static const char* names[] = { "Off", "Pre", "Post", "Pre + Post", "Pre + Post + SC" };
     const int m = juce::jlimit (0, 4, juce::roundToInt (proc.apvts.getRawParameterValue (ID::anaMode)->load()));
-    const juce::String t = juce::String ("Analyzer:  ") + names[m];
+    const juce::String t = juce::String ("Analyzer: ") + names[m];
     if (t != analyzerText) { analyzerText = t; anaBtn.setButtonText (t); }
 }
 
@@ -207,177 +245,259 @@ void StructQAudioProcessorEditor::showAnalyzerMenu()
         });
 }
 
-void StructQAudioProcessorEditor::paint (juce::Graphics& g)
+void StructQAudioProcessorEditor::showConsoleMenu()
 {
-    applyThemeFor (*this);
-    g.fillAll (Colours::background);
+    juce::PopupMenu m;
+    auto names = driveTypeNames();
+    names.insert (0, "Off");
+    for (int i = 0; i < names.size(); ++i) m.addItem (1 + i, names[i], true, i == console);
+    juce::Component::SafePointer<StructQAudioProcessorEditor> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&consoleBtn),
+                     [safe] (int r) { if (safe != nullptr && r > 0) safe->selectConsole (r - 1); });
+}
 
-    for (auto area : { headerArea, footerArea })
-    {
-        drawBrushedMetal (g, area.toFloat(), Colours::metal);
-        const float sy = (float) area.getCentreY();
-        drawScrew (g, { 7.0f, sy }, 2.8f);
-        drawScrew (g, { (float) getWidth() - 7.0f, sy }, 2.8f);
-    }
-    if (isAnalogTheme())
-    {
-        // panel joints: engraved grooves where the strips meet the face
-        drawGroove (g, 0.0f, (float) getWidth(), (float) headerArea.getBottom() - 2.0f);
-        drawGroove (g, 0.0f, (float) getWidth(), (float) footerArea.getY());
-    }
+// ================================================================ info
+void StructQAudioProcessorEditor::InfoBox::paint (juce::Graphics& g)
+{
+    const auto r = getLocalBounds().toFloat().withSizeKeepingCentre (340.0f, 184.0f);
+    g.fillAll (juce::Colours::black.withAlpha (0.35f));
+    g.setColour (Colours::popup);
+    g.fillRoundedRectangle (r, 8.0f);
+    g.setColour (juce::Colours::white.withAlpha (0.16f));
+    g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f);
+
+    auto a = r.reduced (18.0f, 14.0f);
+    auto top = a.removeFromTop (38.0f);
+    drawLogo (g, top.getX(), top.getY() + 4.0f);
+    g.setColour (Colours::popupText);
+    g.setFont (uiFont (22.0f, true).withExtraKerningFactor (0.08f));
+    crispText (g, "AM-Q", top.withTrimmedLeft (36.0f), juce::Justification::centredLeft);
+    g.setFont (uiFont (12.5f));
+    crispText (g, "Version " JucePlugin_VersionString, top, juce::Justification::centredRight);
+
+    auto line = [&] { g.setColour (juce::Colours::white.withAlpha (0.10f)); g.fillRect (a.removeFromTop (9.0f).withHeight (1.0f).translated (0.0f, 4.0f)); };
+    line();
+    g.setColour (Colours::popupText);
+    g.setFont (uiFont (13.0f));
+    for (const auto& text : { juce::String ("24-band equalizer with dynamic bands, linear phase"), juce::String ("and transient / sustain split."),
+                              juce::String(), "Console saturation: " + driveTypeNames().joinIntoString (", ") })
+        crispText (g, text, a.removeFromTop (text.isEmpty() ? 7.0f : 19.0f), juce::Justification::centredLeft);
+    a.removeFromTop (7.0f);
+    line();
+    g.setFont (uiFont (13.0f, true));
+    g.setColour (Colours::popupText);
+    crispText (g, juce::String::fromUTF8 ("\xc2\xa9 2026 \xc3\x96nder Yi\xc4\x9fit T\xc3\xbcrk"), a.removeFromTop (28.0f), juce::Justification::centredLeft);
+}
+
+// ================================================================ presets
+void StructQAudioProcessorEditor::showPresetMenu()
+{
+    const auto& list = presetLibrary();
+    const auto current = proc.apvts.state.getProperty ("preset").toString();
+    juce::PopupMenu m;
+    if (list.empty())
+        m.addItem (-1, "No presets on this computer", false);
     else
     {
-    // crimson trim lines
-    g.setColour (Colours::accentDark.withAlpha (0.9f));
-    g.fillRect (0, headerArea.getBottom() - 2, getWidth(), 2);
-    g.fillRect (0, footerArea.getY(), getWidth(), 2);
-    }
-
-    // logo: "AM-Q" + tagline/version + current mode plate
-    {
-        auto hdr = headerArea.toFloat();
-        float x = (float) juce::roundToInt (getWidth() * 0.13f);
-        const float xMax = (float) juce::roundToInt (getWidth() * 0.405f) - 8.0f;
-        const auto lf = uiFont (20.0f, true);
-        const float wAM = juce::GlyphArrangement::getStringWidth (lf, "AM");
-        const float wDash = juce::GlyphArrangement::getStringWidth (lf, "-");
-        const float wQ = juce::GlyphArrangement::getStringWidth (lf, "Q");
-        auto drawPart = [&] (const juce::String& t, float px, float w, juce::Colour c)
+        m.addSectionHeader (juce::String::fromUTF8 ("\xe2\x89\x88  uses a control AM-Q does not have"));
+        for (const char* product : { "Pro-Q 4", "Pro-Q 3" })
         {
-            const juce::Rectangle<float> r (px, hdr.getY(), w + 2.0f, hdr.getHeight());
-            g.setColour (juce::Colours::black.withAlpha (0.7f));
-            g.drawText (t, r.translated (0.0f, 1.0f), juce::Justification::centredLeft, false);
-            g.setColour (c);
-            g.drawText (t, r, juce::Justification::centredLeft, false);
-        };
-        g.setFont (lf);
-        drawPart ("AM", x, wAM, Colours::text);
-        drawPart ("-", x + wAM + 1.0f, wDash, Colours::textDim);
-        drawPart ("Q", x + wAM + wDash + 2.0f, wQ, Colours::accent);
-        x += wAM + wDash + wQ + 12.0f;
-
-        // engraved divider
-        g.setColour (juce::Colours::black.withAlpha (0.6f));
-        g.fillRect (x, hdr.getY() + 11.0f, 1.0f, hdr.getHeight() - 22.0f);
-        g.setColour (juce::Colours::white.withAlpha (0.08f));
-        g.fillRect (x + 1.0f, hdr.getY() + 11.0f, 1.0f, hdr.getHeight() - 22.0f);
-        x += 10.0f;
-
-        // tagline + version
-        if (x + 84.0f < xMax)
-        {
-            g.setFont (uiFont (9.5f, true));
-            g.setColour (Colours::textDim);
-            g.drawText ("MULTI-MODE EQ", juce::Rectangle<float> (x, hdr.getCentreY() - 12.0f, 90.0f, 12.0f), juce::Justification::centredLeft, false);
-            g.setFont (uiFont (9.0f, false));
-            g.setColour (Colours::textDim.withAlpha (0.7f));
-            g.drawText ("v" + juce::String (JucePlugin_VersionString), juce::Rectangle<float> (x, hdr.getCentreY() + 1.0f, 90.0f, 11.0f), juce::Justification::centredLeft, false);
-            x += 92.0f;
-        }
-
-        // mode plate: lamp + DIGITAL / console name
-        const bool an = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
-        juce::String mode = "DIGITAL";
-        if (an)
-            if (auto* p = proc.apvts.getParameter (ID::driveType))
-                mode = p->getCurrentValueAsText().toUpperCase();
-        const auto pf = uiFont (9.5f, true);
-        const float pw = juce::GlyphArrangement::getStringWidth (pf, mode) + 30.0f;
-        if (x + pw < xMax)
-        {
-            const juce::Rectangle<float> plate (x, hdr.getCentreY() - 10.0f, pw, 20.0f);
-            g.setColour (juce::Colours::black.withAlpha (0.45f));
-            g.fillRoundedRectangle (plate, 3.0f);
-            g.setColour (juce::Colours::white.withAlpha (0.07f));
-            g.drawRoundedRectangle (plate.translated (0.0f, 1.0f), 3.0f, 1.0f);
-            g.setColour (juce::Colours::black.withAlpha (0.6f));
-            g.drawRoundedRectangle (plate, 3.0f, 1.0f);
-            const juce::Rectangle<float> lampR (plate.getX() + 8.0f, plate.getCentreY() - 3.5f, 7.0f, 7.0f);
-            const auto lampC = an ? Colours::lamp : Colours::accent;
-            g.setColour (lampC.withAlpha (0.25f));
-            g.fillEllipse (lampR.expanded (3.0f));
-            g.setColour (lampC);
-            g.fillEllipse (lampR);
-            g.setColour (juce::Colours::white.withAlpha (0.5f));
-            g.fillEllipse (lampR.getX() + 1.5f, lampR.getY() + 1.0f, 2.5f, 2.0f);
-            g.setFont (pf);
-            g.setColour (Colours::text.withAlpha (0.9f));
-            g.drawText (mode, plate.withTrimmedLeft (21.0f), juce::Justification::centredLeft, false);
+            juce::PopupMenu all, folder;
+            juce::String folderName;
+            bool folderTicked = false, ticked = false;
+            auto close = [&] { if (folder.getNumItems() > 0) all.addSubMenu (folderName, folder, true, nullptr, folderTicked); folder = {}; folderTicked = false; };
+            for (int i = 0; i < (int) list.size(); ++i)
+            {
+                const auto& p = list[(size_t) i];
+                if (! p.id.startsWith (juce::String (product) + "/")) continue;
+                const auto path = p.id.fromFirstOccurrenceOf ("/", false, false);
+                const auto dir = path.containsChar ('/') ? path.upToLastOccurrenceOf ("/", false, false) : juce::String();
+                if (dir != folderName) { close(); folderName = dir; }
+                const bool on = p.id == current;
+                ticked = ticked || on;
+                const auto text = p.name() + (p.exact ? juce::String() : juce::String::fromUTF8 ("  \xe2\x89\x88"));
+                if (dir.isEmpty()) all.addItem (1 + i, text, true, on);
+                else { folder.addItem (1 + i, text, true, on); folderTicked = folderTicked || on; }
+            }
+            close();
+            if (all.getNumItems() > 0) m.addSubMenu (juce::String (product).getLastCharacters (1), all, true, nullptr, ticked);
         }
     }
-
-    // preamp strip frame
-    if (! driveArea.isEmpty())
+    juce::Component::SafePointer<StructQAudioProcessorEditor> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&presetBtn), [safe] (int r)
     {
-        const bool on = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
-        auto d = driveArea.toFloat().reduced (0.5f, 3.0f);
-        g.setColour (juce::Colours::black.withAlpha (0.3f));
-        g.fillRoundedRectangle (d, 4.0f);
-        g.setColour (Colours::accent.withAlpha (on ? 0.6f : 0.2f));
-        g.drawRoundedRectangle (d, 4.0f, 1.0f);
+        if (safe == nullptr || r <= 0) return;
+        safe->proc.undoManager.beginNewTransaction();
+        loadPreset (presetLibrary()[(size_t) r - 1], safe->proc.apvts);
+    });
+}
+
+void StructQAudioProcessorEditor::stepPreset (int delta)
+{
+    const auto& list = presetLibrary();
+    if (list.empty()) return;
+    const auto current = proc.apvts.state.getProperty ("preset").toString();
+    const int n = (int) list.size();
+    int i = delta > 0 ? -1 : n;
+    for (int k = 0; k < n; ++k) if (list[(size_t) k].id == current) i = k;
+    proc.undoManager.beginNewTransaction();
+    loadPreset (list[(size_t) ((i + delta + n) % n)], proc.apvts);
+}
+
+void StructQAudioProcessorEditor::updatePresetName()
+{
+    const auto id = proc.apvts.state.getProperty ("preset").toString();
+    if (id == presetShown) return;
+    presetShown = id;
+    auto name = id.isEmpty() ? juce::String ("Presets") : id.fromLastOccurrenceOf ("/", false, false);
+    const auto font = uiFont (12.2f).withExtraKerningFactor (0.03f);
+    const float room = (float) presetBtn.getWidth() - 12.0f;
+    if (juce::GlyphArrangement::getStringWidth (font, name) > room)
+    {
+        while (name.isNotEmpty() && juce::GlyphArrangement::getStringWidth (font, name + "...") > room) name = name.dropLastCharacters (1);
+        name = name.trimEnd() + "...";
+    }
+    presetBtn.setButtonText (name);
+}
+
+void StructQAudioProcessorEditor::selectConsole (int index)
+{
+    auto set = [this] (const char* id, float v)
+    {
+        auto* p = proc.apvts.getParameter (id);
+        const float n = p->convertTo0to1 (v);
+        if (p->getValue() == n) return;
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (n);
+        p->endChangeGesture();
+    };
+    proc.undoManager.beginNewTransaction();
+    if (index > 0) set (ID::driveType, (float) (index - 1));
+    set (ID::analogEq, index > 0 ? 1.0f : 0.0f);
+}
+
+void StructQAudioProcessorEditor::paint (juce::Graphics& g)
+{
+    if (std::exchange (faceConsole, console) != console) face = {};
+    drawKept (g, face, getLocalBounds(), true, [this] (juce::Graphics& f) { paintFace (f); });
+}
+
+void StructQAudioProcessorEditor::paintFace (juce::Graphics& g)
+{
+    applyThemeFor (*this);
+    const auto all = getLocalBounds().toFloat();
+    const bool analog = isAnalogTheme();
+    drawFace (g, all);
+
+    // footer strip
+    const auto foot = all.withTop (all.getBottom() - (float) footerH);
+    g.setColour (Colours::outline);
+    g.fillRect (foot.withHeight (1.0f));
+
+    // the graph's cut-out in the face plate
+    const auto plot = display.getBounds().toFloat();
+    g.setColour (analog ? juce::Colour (0xff0b0b0b) : Colours::background);
+    g.fillRoundedRectangle (plot.expanded (6.0f, 5.0f), 6.0f);
+    g.setColour (Colours::edge.withAlpha (0.55f));
+    g.drawRoundedRectangle (plot.expanded (6.0f, 5.0f), 6.0f, 1.0f);
+
+    drawShelf (g, foot, (float) driveSl.getX() - 16.0f, (float) orderBtn.getRight() + 9.0f);
+    drawLogo (g, 18.0f, 9.0f);
+    g.setFont (uiFont (22.0f, true).withExtraKerningFactor (0.08f));
+    g.setColour (analog ? Colours::text : juce::Colour (0xfff2f3f4));
+    crispText (g, "AM-Q", juce::Rectangle<float> (52.0f, 0.0f, 160.0f, (float) headerH - 1.0f), juce::Justification::centredLeft);
+
+    // meter frame and scale
+    const auto m = meter.getBounds().toFloat();
+    auto bars = analog ? m.reduced (9.0f) : m.withTrimmedTop ((float) LevelMeter::topSpace);
+    if (analog)
+    {
+        g.setColour (juce::Colour (0xff0b0b0b));
+        g.fillRoundedRectangle (m.expanded (1.0f), 4.0f);
+        g.setColour (Colours::edge.withAlpha (0.6f));
+        g.drawRoundedRectangle (m.expanded (1.0f), 4.0f, 1.0f);
+        g.setFont (uiFont (11.0f));
+        g.setColour (Colours::text);
+        const float cw = (bars.getWidth() - 4.0f) * 0.5f;
+        crispText (g, "L", juce::Rectangle<float> (bars.getX() - 4.0f, m.getY() - 15.0f, cw + 8.0f, 12.0f), juce::Justification::centred);
+        crispText (g, "R", juce::Rectangle<float> (bars.getX() + cw, m.getY() - 15.0f, cw + 8.0f, 12.0f), juce::Justification::centred);
+    }
+    g.setFont (uiFont (11.0f));
+    g.setColour (analog ? Colours::text : juce::Colour (0xff8d969d));
+    for (int db : { 0, 6, 12, 18, 24, 36, 48 })
+    {
+        const float y = bars.getY() + bars.getHeight() * (float) db / 48.0f + (db == 0 ? 4.0f : db == 48 ? -4.0f : 0.0f);
+        crispText (g, juce::String (db), juce::Rectangle<float> (m.getRight() + (analog ? 5.0f : 0.0f), y - 7.0f, 20.0f, 14.0f),
+                    juce::Justification::centredLeft);
     }
 }
 
 void StructQAudioProcessorEditor::resized()
 {
+    face = {};
     proc.editorWidth.store (getWidth());
     proc.editorHeight.store (getHeight());
 
-    // Control placement follows FabFilter Pro-Q 4 (positions as fractions of the width) so the
-    // muscle memory of Pro-Q users carries over. Visual design is StructQ's own.
-    const float W = (float) getWidth();
-    auto at = [W] (float frac, int w) { return juce::roundToInt (W * frac) - w / 2; };
-
-    auto r = getLocalBounds();
-    headerArea = r.removeFromTop (46);
-    footerArea = r.removeFromBottom (30);
-    display.setBounds (r);
+    // One layout for every mode, so nothing moves when the console changes.
+    const int W = getWidth(), H = getHeight(), fy = H - footerH;
+    display.setBounds (0, headerH, W - meterW, fy - headerH);
+    meter.setBounds (W - 65, headerH + 21, 43, fy - headerH - 28);
 
     // ---------------- header
-    const int hy = headerArea.getCentreY();
-    undoBtn.setBounds (at (0.409f, 24), hy - 12, 24, 24);
-    redoBtn.setBounds (at (0.433f, 24), hy - 12, 24, 24);
-    aBtn.setBounds (at (0.469f, 20), hy - 11, 20, 22);
-    bBtn.setBounds (at (0.486f, 20), hy - 11, 20, 22);
-    copyBtn.setBounds (at (0.506f, 24), hy - 12, 24, 24);
-
-    int x = juce::roundToInt (W * 0.548f);
-    tsBtn.setBounds (x, hy - 12, 86, 24);
-    x += 96;
-    auto cell = [&x, hy] (juce::Slider& sl, juce::Label& lb, int labelW, int textW)
+    vu.setBounds (130, 2, 212, headerH - 8);
+    const int hy = 10, cx = W / 2;
+    const int tsX = W - 121;
+    int x = juce::jmin (cx - 85, tsX - 356 - 206);
+    auto place = [&x] (juce::Component& c, int y, int w, int gap) { c.setBounds (x, y, w, 24); x += w + gap; };
+    place (aBtn, hy, 27, 1);
+    place (bBtn, hy, 27, 1);
+    place (copyBtn, hy, 45, 8);
+    place (undoBtn, hy, 45, 1);
+    place (redoBtn, hy, 45, 1);
     {
-        lb.setBounds (x, hy - 8, labelW, 16);
-        x += labelW;
-        sl.setBounds (x, hy - 15, 30 + textW, 30);
-        x += 30 + textW + 8;
+        const int left = juce::jmax (350, aBtn.getX() - 262);     // up to the VU meters
+        prevBtn.setBounds (left, hy, 20, 24);
+        nextBtn.setBounds (aBtn.getX() - 28, hy, 20, 24);
+        presetBtn.setBounds (left + 21, hy, nextBtn.getX() - left - 22, 24);
+        presetShown = "?";
+    }
+    tsBtn.setBounds (tsX, hy, 78, 24);
+    infoBtn.setBounds (W - 39, hy, 24, 24);
+    infoBox.setBounds (getLocalBounds());
+
+    x = tsX - 356;
+    auto cell = [&x] (juce::Slider& sl, juce::Label& lb, int labelW, int textW)
+    {
+        lb.setBounds (x, 14, labelW, 16);
+        x += labelW + 2;
+        sl.setBounds (x, 7, 30 + textW, 30);
+        x += 30 + textW + 4;
     };
-    cell (sensSl, sensLb, 34, 40);
-    cell (smoothSl, smoothLb, 46, 44);
+    cell (sensSl, sensLb, 30, 38);
+    cell (smoothSl, smoothLb, 46, 40);
     cell (balSl, balLb, 52, 48);
-    meterArea = {};
 
-    // ---------------- footer
-    const int fy = footerArea.getY(), fh = footerArea.getHeight();
-    // analog section: ANALOG EQ switch + desk model + preamp drive/mix in one strip
-    const int px = juce::roundToInt (W * 0.13f), px1 = juce::roundToInt (W * 0.45f);
-    driveArea = { px, fy, px1 - px, fh };
-    deskArea = {};
-    int dx = px + 6;
-    analogBtn.setBounds (dx, fy + 4, 74, fh - 8);              dx += 74 + 4;
-    const int boxW = juce::jmax (70, (px1 - 6) - dx - 6 - 72 - 4 - 64);
-    driveBox.setBounds (dx, fy + 4, boxW, fh - 8);             dx += boxW + 6;
-    preampLb.setVisible (false);
-    driveLb.setVisible (false);
-    mixLb.setVisible (false);
-    driveSl.setBounds (dx, fy + 2, 72, fh - 4);                dx += 72 + 4;
-    mixSl.setBounds (dx, fy + 2, 64, fh - 4);
-    modeBox.setBounds (px1 + 8, fy + 3, 104, fh - 6);
+    // ---------------- footer: console section from the left, output section from the right
+    const int by = fy + 5;
+    x = 10;
+    place (consoleBtn, by, 144, 18);
+    place (driveSl, by, 84, 2);
+    place (trimSl, by, 84, 2);
+    place (mixSl, by, 86, 2);
+    place (osBox, by, 58, 1);
+    place (orderBtn, by, 66, 0);
 
-    anaBtn.setBounds (at (0.65f, 170), fy + 3, 170, fh - 6);
-    invBtn.setBounds (at (0.761f, 22), fy + 4, 22, 22);
-    autoBtn.setBounds (at (0.791f, 22), fy + 4, 22, 22);
-    scaleVal.setBounds (at (0.818f, 44), fy + 2, 44, fh - 4);
-    outVal.setBounds (at (0.851f, 58), fy + 2, 58, fh - 4);
+    outVal.setBounds (W - 90, by, 66, 24);
+    scaleVal.setBounds (W - 146, by, 52, 24);
+    invBtn.setBounds (W - 182, by, 32, 24);
+    autoBtn.setBounds (W - 266, by, 82, 24);
+    anaBtn.setBounds (W - 404, by, 132, 24);
+    modeBox.setBounds (W - 507, by, 100, 24);
+
+    // the footer buttons fill the strip, their lamps sit on its edge
+    for (auto* c : { (juce::Component*) &consoleBtn, (juce::Component*) &osBox, (juce::Component*) &orderBtn, (juce::Component*) &modeBox,
+                     (juce::Component*) &anaBtn, (juce::Component*) &autoBtn, (juce::Component*) &invBtn })
+        c->setBounds (c->getX(), fy, c->getWidth(), footerH);
 
     positionPanel (false);
 }
@@ -398,7 +518,7 @@ void StructQAudioProcessorEditor::positionPanel (bool animate)
     if (panel.getBand() != b) panel.setBand (b);
     if (! panel.isVisible()) { panel.setVisible (true); panelAlpha = 0.0f; panelX = -1.0f; panelY = -1.0f; }
 
-    const auto area = display.getBounds().withTrimmedRight (20);
+    const auto area = display.getBounds();
     const int w = juce::jmin (panel.getWidth(), area.getWidth() - 8);
     const int mainW = juce::jmin (BandPanel::mainWidth, w);
     const int hgt = BandPanel::panelHeight;
@@ -413,7 +533,7 @@ void StructQAudioProcessorEditor::positionPanel (bool animate)
     panelBand = b;
 
     // docked at the bottom; moves to the top when the selected node sits behind it
-    const float bottomY = (float) (area.getBottom() - hgt - 20);
+    const float bottomY = (float) (area.getBottom() - hgt - 4);
     const float targetY = node.y > bottomY - 26.0f ? (float) area.getY() + 10.0f : bottomY;
     if (panelY < 0.0f || ! animate) panelY = targetY;
     else panelY += (targetY - panelY) * 0.3f;
@@ -425,27 +545,43 @@ void StructQAudioProcessorEditor::positionPanel (bool animate)
 
 void StructQAudioProcessorEditor::onFrame()
 {
-    proc.undoManager.refreshIdle (juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown());
-    // digital EQ -> modern knobs; analog EQ -> every knob follows the selected console model
-    const bool analog = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
-    const int model = juce::jlimit (0, 2, juce::roundToInt (proc.apvts.getRawParameterValue (ID::driveType)->load()));
+    // Fast screens: about 60 pictures a second are enough. Everything that moves per refresh is told how many
+    // refreshes went by, so it looks the same. (Dragging repaints at the full rate by itself.)
+    const double time = juce::Time::getMillisecondCounterHiRes();
+    if (time - lastFrame < 12.0) { ++skippedFrames; return; }
+    const int frames = juce::jmin (4, skippedFrames + 1);
+    lastFrame = time;
+    skippedFrames = 0;
 
-    const int ds = analog ? model : (int) DeskStyle::Digital;
-    if (ds != deskStyle)
+    Fingerprint settings;
+    for (auto* p : proc.getParameters()) settings.add (p->getValue());
+    const bool mouseHeld = juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown();
+    if (settings.value != lastSettings || mouseHeld || proc.undoManager.wantsRefresh())
     {
-        deskStyle = ds;
-        lnf.setDeskStyle ((DeskStyle) ds);
+        lastSettings = settings.value;
+        proc.undoManager.refreshIdle (mouseHeld);
+    }
+    if (auto* peer = getPeer(); peer == nullptr || ! peer->isShowing()) return;   // a hidden window draws nothing
+
+    // the whole look follows the console; saturation off = digital
+    const bool on = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
+    const int model = juce::jlimit (0, 2, juce::roundToInt (proc.apvts.getRawParameterValue (ID::driveType)->load()));
+    const int now = on ? 1 + model : 0;
+    if (now != console)
+    {
+        console = now;
+        lnf.setDeskStyle (on ? (DeskStyle) model : DeskStyle::Digital);
+        for (auto* b : { &osBox, &modeBox }) b->setColour (juce::ComboBox::textColourId, shelfInk());
+        consoleBtn.setButtonText ("Console: " + (on ? driveTypeNames()[model] : juce::String ("Off")));
+        consoleBtn.setToggleState (on, juce::dontSendNotification);
+        for (auto* c : { (juce::Component*) &driveSl, (juce::Component*) &trimSl, (juce::Component*) &mixSl, (juce::Component*) &orderBtn, (juce::Component*) &osBox })
+            c->setEnabled (on);
+        vu.setVisible (on);
+        sendLookAndFeelChange();
         repaint();
     }
 
-    // preamp knobs never go digital: they always follow the desk model
-    if (model != preampStyle)
-    {
-        preampStyle = model;
-        preampLnf.setDeskStyle ((DeskStyle) model);
-        driveSl.repaint();
-        mixSl.repaint();
-    }
+    updatePresetName();
 
     // T/S split controls only when the split is on
     const bool ts = proc.apvts.getRawParameterValue (ID::tsOn)->load() > 0.5f;
@@ -453,13 +589,20 @@ void StructQAudioProcessorEditor::onFrame()
                      (juce::Component*) &smoothLb, (juce::Component*) &balSl, (juce::Component*) &balLb })
         if (c->isVisible() != ts) c->setVisible (ts);
 
-    display.refresh();
+    display.refresh (frames, settings.value);
+    vu.push (proc.takeDrivePeak (0), proc.takeDrivePeak (1));
+    {
+        const float l = juce::Decibels::gainToDecibels (proc.takeOutputPeak (0), -100.0f);
+        meter.push (l, juce::Decibels::gainToDecibels (proc.takeOutputPeak (1), -100.0f), frames);
+    }
     if (panel.refreshFromParams()) positionPanel (false);
-    positionPanel (true);
+    for (int i = 0; i < frames; ++i) positionPanel (true);
     updateAnalyzerText();
 
     undoBtn.setEnabled (proc.undoManager.canUndo());
     redoBtn.setEnabled (proc.undoManager.canRedo());
+    copyBtn.setEnabled (proc.undoManager.slotsDiffer());
+    updateABButtons();
 
     const bool ag = proc.apvts.getRawParameterValue (ID::autoGain)->load() > 0.5f;
     const float agv = proc.getAutoGainDB();
@@ -467,12 +610,5 @@ void StructQAudioProcessorEditor::onFrame()
     modeBox.setTooltip (proc.apvts.getRawParameterValue (ID::phaseMode)->load() > 0.5f
                             ? "Processing mode - latency " + juce::String (proc.getLatencySamples()) + " samples"
                             : juce::String ("Processing mode"));
-    {
-        const bool an = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
-        const int modeKey = an ? 1 + (int) proc.apvts.getRawParameterValue (ID::driveType)->load() : 0;
-        if (modeKey != lastModeKey) { lastModeKey = modeKey; repaint (headerArea); }
-        for (auto* c : { (juce::Component*) &driveBox, (juce::Component*) &driveSl, (juce::Component*) &mixSl })
-            if (c->isEnabled() != an) { c->setEnabled (an); c->setAlpha (an ? 1.0f : 0.35f); }
-    }
-    repaint (driveArea);
+    orderBtn.setButtonText (juce::String::fromUTF8 (orderBtn.getToggleState() ? "EQ \xe2\x80\xba Sat" : "Sat \xe2\x80\xba EQ"));
 }

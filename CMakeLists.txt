@@ -17,7 +17,7 @@ else()
 endif()
 
 juce_add_plugin(StructQ
-    COMPANY_NAME "NK Audio"
+    COMPANY_NAME "Onder Yigit Turk"
     BUNDLE_ID "com.nkaudio.amq"
     PLUGIN_MANUFACTURER_CODE Nkau
     PLUGIN_CODE Stq4
@@ -45,7 +45,9 @@ target_sources(StructQ PRIVATE
     Source/UI/EQDisplay.cpp
     Source/UI/BandPanel.cpp
     Source/UI/Widgets.cpp
-    Source/DSP/ConsoleDrive.cpp)
+    Source/PresetLibrary.cpp
+    Source/DSP/ConsoleDrive.cpp
+    Source/DSP/Oversampler.cpp)
 
 target_include_directories(StructQ PRIVATE Source)
 

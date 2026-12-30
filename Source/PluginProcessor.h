@@ -10,99 +10,147 @@
 #include "DSP/ConsoleDrive.h"
 
 
-/** Pro-Q style undo: one step = one whole user action (snapshot of the full state taken
-    when a gesture starts), instead of every small parameter move. */
-class SnapshotUndo
+/** Undo: one step = one whole action (a drag, a click, a run of the mouse wheel, a preset, an A/B switch).
+    Only changes made in the window are recorded, automation is not. Holds both A/B settings. */
+class SnapshotUndo : private juce::AudioProcessorParameter::Listener
 {
 public:
-    void attach (juce::AudioProcessorValueTreeState& s) { st = &s; }
-    /** GUI frame: catches every change that did not start its own transaction (mouse wheel,
-        typed values, keys...). Pro-Q style grouping: consecutive changes of the same control(s)
-        are ONE undo step (e.g. wheel 6.5 -> 7.2, undo -> 6.5), until another action starts. */
+    ~SnapshotUndo() override
+    {
+        if (owner != nullptr) for (auto* p : owner->getParameters()) p->removeListener (this);
+    }
+    void attach (juce::AudioProcessorValueTreeState& s)
+    {
+        st = &s;
+        owner = &s.processor;
+        for (auto* p : owner->getParameters()) p->addListener (this);
+        clearUndoHistory();
+    }
+
+    /** Every frame in which something changed (or the mouse button is down). */
     void refreshIdle (bool mouseHeld)
     {
         if (st == nullptr) return;
-        auto cur = st->copyState();
-        if (mouseHeld)
-        {
-            // clicks/drags push their own snapshot at mouse-down; the whole drag is one step
-            idle = cur;
-            lastKey = "#mouse";
-            return;
-        }
-        if (idle.isValid() && ! cur.isEquivalentTo (idle))
-        {
-            const double t = juce::Time::getMillisecondCounterHiRes();
-            const auto key = changedKey (idle, cur);
-            if (key != lastKey)
-                push (idle);                       // state before this run of changes
-            lastKey = key;
-            lastChange = t;
-        }
-        idle = cur;
+        if (stale.exchange (false)) { undoStack.clear(); redoStack.clear(); idle = st->copyState(); other = idle.createCopy(); rememberValues(); }
+        if (! mouseHeld && gestures.load() <= 0) commit();         // a drag is finished when the button is up
     }
-    /** Kept for callers: the frame check does the work now. */
-    void wheelTouched() {}
-    /** Slider drag start. JUCE also fires this for every mouse-wheel tick: only a real
-        mouse press starts a new step (wheel runs are grouped by refreshIdle). */
-    void beginMouseGesture()
+    bool wantsRefresh() const noexcept { return pending.load() || stale.load(); }
+    /** The mouse wheel moves things in many small steps: together they are one action. */
+    void wheelTouched() { wheel = true; }
+    /** This action is a step even if it changes nothing. */
+    void markStep() { moved = true; }
+    /** A new action starts. */
+    void beginNewTransaction (const juce::String& = {}) { commit(); lastWheel = 0.0; }
+    void beginMouseGesture() {}
+
+    bool canUndo() const { return ! undoStack.empty() || pending.load(); }
+    bool canRedo() const { return ! redoStack.empty() && ! pending.load(); }
+    void undo() { commit(); step (undoStack, redoStack); }
+    void redo() { commit(); step (redoStack, undoStack); }
+    /** A new session was loaded (any thread): both sides start with it. */
+    void clearUndoHistory() { stale = true; }
+
+    /** The selected bands belong to a step: set by the graph while the window is open. */
+    std::function<juce::uint32()> getSelection;
+    std::function<void (juce::uint32)> setSelection;
+
+    int getSlot() const noexcept { return slot; }
+    bool slotsDiffer() const noexcept { return differ; }
+    void switchSlot()
     {
-        if (juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown())
-            beginNewTransaction();
+        commit();
+        push();
+        auto now = idle;
+        st->replaceState (other.createCopy());
+        other = now;
+        slot = 1 - slot;
+        settle();
     }
-    void beginNewTransaction (const juce::String& = {})
+    void copyToOther()
     {
-        if (st == nullptr) return;
-        push (st->copyState());
-        lastKey = {};                              // a new explicit action: next change starts a new step
+        commit();
+        if (! differ) return;
+        push();
+        other = idle.createCopy();
+        settle();
     }
-    void push (const juce::ValueTree& now)
+
+private:
+    struct Snapshot { juce::ValueTree state, other; int slot; juce::uint32 selection; };
+
+    void push()
     {
-        if (! undoStack.empty() && undoStack.back().isEquivalentTo (now)) return;
-        undoStack.push_back (now);
+        undoStack.push_back ({ idle, other, slot, idleSelection });
         if (undoStack.size() > 200) undoStack.erase (undoStack.begin());
         redoStack.clear();
     }
-    bool canUndo() const { return ! undoStack.empty(); }
-    bool canRedo() const { return ! redoStack.empty(); }
-    void undo() { step (undoStack, redoStack); }
-    void redo() { step (redoStack, undoStack); }
-    void clearUndoHistory() { undoStack.clear(); redoStack.clear(); if (st != nullptr) idle = st->copyState(); }
-private:
-    void step (std::vector<juce::ValueTree>& from, std::vector<juce::ValueTree>& to)
+    void settle()
     {
-        if (st == nullptr) return;
+        idle = st->copyState();
+        idleSelection = getSelection ? getSelection() : 0;
+        differ = ! idle.isEquivalentTo (other);
+        pending = false;
+        wheel = false;
+        lastWheel = 0.0;
+        moved = false;
+        rememberValues();
+    }
+    void rememberValues()
+    {
+        const auto& params = owner->getParameters();
+        idleValues.resize ((size_t) params.size());
+        for (int i = 0; i < params.size(); ++i) idleValues[(size_t) i] = params[i]->getValue();
+    }
+    /** Turns what was changed since the last action into a step. */
+    void commit()
+    {
+        const bool byHand = pending.exchange (false), byWheel = std::exchange (wheel, false);
+        const bool cameBack = moved.exchange (false) && byHand && ! byWheel;   // dragged away and back: a step too
         auto now = st->copyState();
-        while (! from.empty() && from.back().isEquivalentTo (now)) from.pop_back();   // skip no-op snapshots
-        if (from.empty()) return;
-        to.push_back (now);
-        st->replaceState (from.back());
-        from.pop_back();
-        idle = st->copyState();   // not a new user change
-        lastKey = {};
-    }
-    static juce::String changedKey (const juce::ValueTree& a, const juce::ValueTree& b)
-    {
-        if (a.getNumChildren() != b.getNumChildren()) return "*";
-        juce::String k;
-        for (int i = 0; i < a.getNumChildren(); ++i)
+        if (now.isEquivalentTo (idle) && ! cameBack) return;
+        if (byHand)
         {
-            const auto ca = a.getChild (i), cb = b.getChild (i);
-            if (! ca.isEquivalentTo (cb))
-                k << ca.getProperty ("id", ca.getType().toString()).toString() << ";";
+            const double time = juce::Time::getMillisecondCounterHiRes();
+            if (! byWheel || time - lastWheel > 470.0 || undoStack.empty()) push();
+            else redoStack.clear();
+            lastWheel = byWheel ? time : 0.0;
         }
-        for (int i = 0; i < a.getNumProperties(); ++i)
-            if (a.getProperty (a.getPropertyName (i)) != b.getProperty (a.getPropertyName (i)))
-                k << a.getPropertyName (i).toString() << ";";
-        return k;
+        idle = now;
+        idleSelection = getSelection ? getSelection() : 0;
+        differ = ! idle.isEquivalentTo (other);
+        rememberValues();
     }
+    void step (std::vector<Snapshot>& from, std::vector<Snapshot>& to)
+    {
+        if (from.empty()) return;
+        to.push_back ({ idle, other, slot, idleSelection });
+        const auto s = from.back();
+        from.pop_back();
+        st->replaceState (s.state.createCopy());
+        other = s.other;
+        slot = s.slot;
+        if (setSelection) setSelection (s.selection);
+        settle();
+    }
+    // controls in the window announce a change with a gesture, automation does not
+    void parameterValueChanged (int index, float value) override
+    {
+        if (gestures.load() > 0 && ! moved.load() && juce::MessageManager::existsAndIsCurrentThread()
+            && (size_t) index < idleValues.size() && std::abs (value - idleValues[(size_t) index]) > 1.0e-6f) moved = true;
+    }
+    void parameterGestureChanged (int, bool starts) override { pending = true; gestures += starts ? 1 : -1; }
 
-    static constexpr double kGroupGapMs = 2500.0;
     juce::AudioProcessorValueTreeState* st = nullptr;
-    juce::ValueTree idle;
-    juce::String lastKey;
-    double lastChange = 0.0;
-    std::vector<juce::ValueTree> undoStack, redoStack;
+    juce::AudioProcessor* owner = nullptr;
+    juce::ValueTree idle, other;           // the current settings after the last action, the settings of the other side
+    int slot = 0;
+    juce::uint32 idleSelection = 0;
+    bool differ = false, wheel = false;
+    double lastWheel = 0.0;
+    std::atomic<bool> pending { false }, stale { false }, moved { false };
+    std::vector<float> idleValues;
+    std::atomic<int> gestures { 0 };
+    std::vector<Snapshot> undoStack, redoStack;
 };
 
 class StructQAudioProcessor : public juce::AudioProcessor
@@ -148,10 +196,12 @@ public:
     float getTransientActivity() const noexcept { return tsActivity.load (std::memory_order_relaxed); }
     /** GUI: returns the peak since the last call and resets it. */
     float takeOutputPeak (int ch) noexcept;
+    /** The same for the output of the console saturation (after its trim). */
+    float takeDrivePeak (int ch) noexcept;
     float getAutoGainDB() const noexcept { return autoGainDB.load (std::memory_order_relaxed); }
     double getDisplaySampleRate() const noexcept { const auto r = getSampleRate(); return r > 0.0 ? r : 48000.0; }
 
-    std::atomic<int> editorWidth { 1200 }, editorHeight { 700 };
+    std::atomic<int> editorWidth { 1150 }, editorHeight { 690 };
 
     /** True while the host feeds the side-chain input. */
     bool isSidechainConnected() const noexcept { return scConnected.load (std::memory_order_relaxed); }
@@ -163,9 +213,7 @@ public:
     float getGainScale() const noexcept { return pGainScale->load() / 100.0f; }
 
     // ---- A/B compare (message thread) ----
-    int getCurrentSlot() const noexcept { return currentSlot; }
-    void switchToSlot (int slot);
-    void copyCurrentToOtherSlot();
+    int getCurrentSlot() const noexcept { return undoManager.getSlot(); }
 
 private:
     struct BandPtrs
@@ -189,10 +237,13 @@ private:
     std::atomic<float>* pSens = nullptr; std::atomic<float>* pSmooth = nullptr;
     std::atomic<float>* pBal = nullptr;
     std::atomic<float>* pGainScale = nullptr;
-    std::atomic<float>* pDriveAmt = nullptr; std::atomic<float>* pDriveType = nullptr; std::atomic<float>* pDriveMix = nullptr;
+    std::atomic<float>* pDriveAmt = nullptr; std::atomic<float>* pDriveType = nullptr; std::atomic<float>* pDriveMix = nullptr; std::atomic<float>* pDriveTrim = nullptr;
 
-    sq::ConsoleDrive drive, eqColour;
+    sq::ConsoleDrive drive;
     std::atomic<float>* pAnalogEq = nullptr;
+    std::atomic<float>* pSatOrder = nullptr; std::atomic<float>* pSatQuality = nullptr;
+    bool satFirst = true;
+    int reportedLatency = 0;
     std::atomic<float>* pTsOn = nullptr;
     bool tsWasOn = false;
 
@@ -200,10 +251,6 @@ private:
     int lastSolo = -1;
     sq::BiquadCoeffs soloC[2];
     sq::BiquadState soloS[2][2];
-
-    // A/B
-    juce::ValueTree slots[2];
-    int currentSlot = 0;
 
     std::array<sq::EQBand, sq::kNumBands> bands;
     std::array<sq::BandParams, sq::kNumBands> lastParams;
@@ -220,6 +267,7 @@ private:
     juce::SmoothedValue<float> outGainSm, gTSm, gSSm;
     std::atomic<bool> scConnected { false };
     std::atomic<float> autoGainDB { 0.0f }, tsActivity { 0.0f }, outPeakL { 0.0f }, outPeakR { 0.0f };
+    std::atomic<float> drivePeak[2] { { 0.0f }, { 0.0f } };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StructQAudioProcessor)
 };

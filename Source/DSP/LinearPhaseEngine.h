@@ -39,6 +39,7 @@ public:
 private:
     void run() override;
     void buildKernels (const LPSnapshot& s);
+    void loadKernels() noexcept;
     static void runConv (juce::dsp::Convolution& c, float* data, int n) noexcept;
 
     double fs = 48000.0;
@@ -56,7 +57,12 @@ private:
 
     juce::dsp::ConvolutionMessageQueue queue;
     std::unique_ptr<juce::dsp::Convolution> conv[2][4]; // [stream][LL, LR, RL, RR]
-    std::atomic<bool> crossActive[2];
+    bool crossActive[2] { false, false };
+
+    // Convolution must be loaded and run on one thread: the designer leaves finished kernels here, the audio thread loads them
+    juce::AudioBuffer<float> kernels[2][4];
+    bool kernelsCross[2] { false, false };
+    std::atomic<bool> ready { false };
     juce::AudioBuffer<float> scratch;
 };
 } // namespace sq

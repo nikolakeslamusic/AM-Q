@@ -19,3 +19,6 @@ CLAUDE.md
 .DS_Store
 AM-Q_HANDOFF.md
 cleanup_log.txt
+# kept local, not needed to build
+Measurements/
+ci/

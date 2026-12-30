@@ -14,15 +14,23 @@ public:
     ~StructQAudioProcessorEditor() override;
 
     void paint (juce::Graphics&) override;
+    void paintFace (juce::Graphics&);     // all that never moves
+    juce::Image face;
+    int faceConsole = -1;
     void resized() override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override { proc.undoManager.wheelTouched(); }
 
 private:
     void onFrame();
-    int lastModeKey = -1;
 
     void positionPanel (bool animate);
-    void setupKnob (juce::Slider&, juce::Label&, const juce::String& text, double defaultValue, int textW = 48);
+    void setupKnob (juce::Slider&, juce::Label&, const juce::String& text, double defaultValue, int textW);
+    void selectConsole (int index);   // 0 = off, 1.. = desk model
     void showAnalyzerMenu();
+    void showConsoleMenu();
+    void showPresetMenu();
+    void stepPreset (int delta);
+    void updatePresetName();
     void updateABButtons();
 
     using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
@@ -31,41 +39,50 @@ private:
 
     StructQAudioProcessor& proc;
     sq::StructQLookAndFeel lnf;
-    sq::StructQLookAndFeel preampLnf;   // preamp knobs: always analog (desk model or tape)
 
     EQDisplay display;
     BandPanel panel;
+    sq::LevelMeter meter;
     juce::TooltipWindow tooltips { this, 700 };
 
     // header
-    sq::IconButton undoBtn { sq::IconButton::Icon::Undo, "Undo" }, redoBtn { sq::IconButton::Icon::Redo, "Redo" };
-    juce::TextButton aBtn { "A" }, bBtn { "B" };
-    sq::IconButton copyBtn { sq::IconButton::Icon::Copy, "Copy current state to the other slot" };
+    juce::TextButton aBtn { "A" }, bBtn { "B" }, copyBtn { "Copy" }, undoBtn { "Undo" }, redoBtn { "Redo" };
+    juce::TextButton prevBtn, presetBtn, nextBtn;
+    juce::String presetShown { "?" };
     juce::TextButton tsBtn { "T/S Split" };
+    juce::TextButton infoBtn { "i" };
+
+    /** What AM-Q is, its version and its maker. Covers the window while open: any click closes it. */
+    struct InfoBox : juce::Component
+    {
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override { setVisible (false); }
+    } infoBox;
     juce::Slider sensSl, smoothSl, balSl;
     juce::Label sensLb, smoothLb, balLb;
 
-    // footer (Pro-Q 4 placement: model | processing mode | preamp | analyzer | phase / auto gain | scale | output)
-    juce::ComboBox modeBox;
-    juce::TextButton anaBtn { "Analyzer" };
-    juce::Slider driveSl, mixSl;
-    juce::Label driveLb, mixLb, preampLb;
+    // footer
+    juce::TextButton consoleBtn;
+    sq::MiniKnob driveSl { "Drive" }, trimSl { "Trim" }, mixSl { "Mix" };
+    sq::VuMeter vu;   // console output, only in the console modes
+    juce::ComboBox osBox, modeBox;
+    juce::TextButton orderBtn, anaBtn { "Analyzer" }, autoBtn { "Auto Gain" }, invBtn;
     sq::ValueLabel scaleVal, outVal;
-    juce::ComboBox driveBox;
-    juce::TextButton analogBtn { "Analog EQ" };
-    sq::IconButton autoBtn { sq::IconButton::Icon::AutoGain, "Auto Gain" }, invBtn { sq::IconButton::Icon::PhaseInv, "Phase Invert" };
 
-    std::unique_ptr<SliderAtt> sensA, smoothA, balA, scaleA, driveA, mixA, outA;
-    std::unique_ptr<ComboAtt> modeA, driveTypeA;
-    std::unique_ptr<ButtonAtt> autoA, invA, analogA, tsA;
+    std::unique_ptr<SliderAtt> sensA, smoothA, balA, scaleA, driveA, trimA, mixA, outA;
+    std::unique_ptr<ComboAtt> modeA;
+    std::unique_ptr<juce::ParameterAttachment> osA;
+    std::unique_ptr<ButtonAtt> autoA, invA, tsA, orderA;
 
-    juce::Rectangle<int> headerArea, footerArea, meterArea, driveArea, deskArea;
+    static constexpr int headerH = 44, footerH = 34, meterW = 68;
     juce::String analyzerText;
     void updateAnalyzerText();
-    float meterValue = 0.0f;
     float panelX = -1.0f, panelY = -1.0f, panelAlpha = 0.0f;
     int panelBand = -1;
-    int deskStyle = -1, preampStyle = -1;
+    int console = -1;
+    double lastFrame = 0.0;
+    int skippedFrames = 0;
+    juce::uint64 lastSettings = 0;
 
     juce::VBlankAttachment vblank { this, [this] { onFrame(); } };
 

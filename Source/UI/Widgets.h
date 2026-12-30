@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "LookAndFeel.h"
 #include "../DSP/FilterTypes.h"
 
 namespace sq
@@ -18,7 +19,7 @@ public:
 
 private:
     FilterType type;
-    juce::Colour accent { 0xffe23a4b };
+    juce::Colour accent { 0xfff1d56b };
 };
 
 /** Small icon button (power / close). */
@@ -32,7 +33,7 @@ public:
 
 private:
     Icon icon;
-    juce::Colour accent { 0xffe23a4b };
+    juce::Colour accent { 0xfff1d56b };
 };
 
 /** Drop-down button showing the current filter-shape icon; opens an icon menu. */
@@ -51,11 +52,11 @@ public:
 
 private:
     FilterType shape = FilterType::Bell;
-    juce::Colour accent { 0xffe23a4b };
+    juce::Colour accent { 0xfff1d56b };
 };
 
 /** Compact value field (like a number box): drag up/down to change, double-click to reset,
-    shows the parameter text. Used where Pro-Q style layouts show bare values (scale, output). */
+    shows the parameter text. Used for bare values (scale, output). */
 class ValueLabel : public juce::Slider
 {
 public:
@@ -66,7 +67,60 @@ public:
     juce::Justification justification = juce::Justification::centred;
 };
 
-/** Pill-shaped segmented selector. */
+/** Footer knob: drag to change, double-click to type a value. */
+class MiniKnob : public juce::Slider
+{
+public:
+    explicit MiniKnob (const juce::String& name);
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    std::function<void()> onType;   // called before a typed value is set
+
+private:
+    std::unique_ptr<juce::TextEditor> editor;
+};
+
+/** Output meter on the right, 0 to -48 dB, drawn like the meters of the selected console. */
+class LevelMeter : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    LevelMeter();
+    void push (float leftDB, float rightDB, int frames);   // frames: screen refreshes since the last call
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override { maxPeak = -100.0f; repaint(); }
+
+    /** Space above the bars (peak value in Digital, channel names on the consoles). */
+    static constexpr int topSpace = 20;
+
+private:
+    float level[2] { -100.0f, -100.0f }, hold[2] { -100.0f, -100.0f }, maxPeak = -100.0f;
+    int holdCounter[2] { 0, 0 };
+    int shown[4] { -1, -1, -1, -1 };
+
+    void paintLamps (juce::Graphics&, juce::Rectangle<float>, bool on);
+    juce::Image lampsOff, lampsOn, peakPicture;
+    juce::String peakText;
+    DeskStyle lampStyle = DeskStyle::Digital;
+};
+
+/** Needle meter of the console saturation: same scale and movement as the one on the reference. */
+class VuMeter : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    VuMeter();
+    void push (float left, float right);   // peak since the last call (linear), call every frame
+    void paint (juce::Graphics&) override;
+
+private:
+    float level[2] { 0.0f, 0.0f };
+    int shown[2] { 0, 0 };
+    double lastTime = 0.0;
+
+    void paintDial (juce::Graphics&);     // all but the needles
+    juce::Image dial;
+    DeskStyle dialStyle = DeskStyle::Digital;
+};
+
+/** Segmented selector. */
 class SegmentedControl : public juce::Component, public juce::SettableTooltipClient
 {
 public:

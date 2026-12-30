@@ -58,25 +58,12 @@ StructQAudioProcessor::StructQAudioProcessor()
     pGainScale = apvts.getRawParameterValue (ID::gainScale);
     pDriveAmt  = apvts.getRawParameterValue (ID::driveAmt);
     pDriveType = apvts.getRawParameterValue (ID::driveType);
+    pDriveTrim = apvts.getRawParameterValue (ID::driveTrim);
     pDriveMix  = apvts.getRawParameterValue (ID::driveMix);
     pAnalogEq  = apvts.getRawParameterValue (ID::analogEq);
+    pSatOrder  = apvts.getRawParameterValue (ID::satOrder);
+    pSatQuality = apvts.getRawParameterValue (ID::satQuality);
     pTsOn      = apvts.getRawParameterValue (ID::tsOn);
-}
-
-void StructQAudioProcessor::switchToSlot (int slot)
-{
-    slot = juce::jlimit (0, 1, slot);
-    if (slot == currentSlot) return;
-    slots[currentSlot] = apvts.copyState();
-    currentSlot = slot;
-    if (slots[slot].isValid())
-        apvts.replaceState (slots[slot].createCopy());
-    undoManager.clearUndoHistory();
-}
-
-void StructQAudioProcessor::copyCurrentToOtherSlot()
-{
-    slots[1 - currentSlot] = apvts.copyState();
 }
 
 StructQAudioProcessor::~StructQAudioProcessor() = default;
@@ -108,8 +95,8 @@ void StructQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
 
     work.setSize (10, chunkCap, false, true, false);
     splitter.prepare (fs);
-    drive.prepare (fs);
-    eqColour.prepare (fs);
+    drive.prepare (fs, chunkCap);
+    satFirst = pSatOrder->load() < 0.5f;
     lastSolo = -1;
     for (auto& b : bands) b.prepare (fs);
     lpEngine.prepare (fs, chunkCap);
@@ -130,7 +117,10 @@ void StructQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
 
     lastMode = juce::roundToInt (pMode->load());
     snapshotValid = false;
-    setLatencySamples (lastMode == 1 ? lpEngine.getLatencySamples() : 0);
+    drive.setParameters ((DriveModel) juce::jlimit (0, 2, juce::roundToInt (pDriveType->load())), pAnalogEq->load() > 0.5f,
+                         pDriveAmt->load(), pDriveTrim->load(), pDriveMix->load() / 100.0f, juce::roundToInt (pSatQuality->load()));
+    reportedLatency = (lastMode == 1 ? lpEngine.getLatencySamples() : 0) + drive.getLatencySamples();
+    setLatencySamples (reportedLatency);
 }
 
 void StructQAudioProcessor::releaseResources()
@@ -219,7 +209,6 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         lpEngine.reset();
         lastMode = mode;
         snapshotValid = false;
-        setLatencySamples (mode == 1 ? lpEngine.getLatencySamples() : 0);
     }
 
     // ---- band parameters ----
@@ -244,14 +233,17 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         updateAutoGain();
 
     splitter.setParameters (pSens->load() / 100.0f, pSmooth->load());
-    // desk (console) model colours the EQ and drives the preamp
+    // console saturation (one reference Buss mode per desk), only with Analog EQ on.
+    // Drive 0 = the desk's own colour, off = purely digital EQ (the stage is bypassed exactly).
     const auto model = (DriveModel) juce::jlimit (0, 2, juce::roundToInt (pDriveType->load()));
-    drive.setLevelCompensation (false);   // preamp = console input gain (like the 4000 E IN GAIN)
-    // preamp lives in the analog section: only active with Analog EQ on
-    drive.setParameters (model, pAnalogEq->load() > 0.5f ? pDriveAmt->load() : 0.0f, pDriveMix->load() / 100.0f);
-    // "Analog EQ": gentle console colour on the EQ itself, independent of the Drive (preamp).
-    // Off = purely digital EQ (the stage is bypassed exactly).
-    eqColour.setParameters (model, pAnalogEq->load() > 0.5f ? 5.0f : 0.0f, 1.0f);
+    // Changing the order fades the stage out, moves it, and fades it back in.
+    const bool wantFirst = pSatOrder->load() < 0.5f;
+    if (wantFirst != satFirst && drive.isIdle()) satFirst = wantFirst;
+    drive.setParameters (model, pAnalogEq->load() > 0.5f && wantFirst == satFirst,
+                         pDriveAmt->load(), pDriveTrim->load(), pDriveMix->load() / 100.0f, juce::roundToInt (pSatQuality->load()));
+
+    const int latency = (mode == 1 ? lpEngine.getLatencySamples() : 0) + drive.getLatencySamples();
+    if (latency != reportedLatency) { reportedLatency = latency; setLatencySamples (latency); }
 
     const float bal = tsOn ? juce::jlimit (-1.0f, 1.0f, pBal->load() / 100.0f) : 0.0f;
     gTSm.setTargetValue (bal < 0.0f ? 1.0f + bal : 1.0f);
@@ -312,7 +304,6 @@ void StructQAudioProcessor::resetDSP()
     lpEngine.reset();
     splitter.reset();
     drive.reset();
-    eqColour.reset();
 }
 
 void StructQAudioProcessor::reset()
@@ -330,13 +321,10 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
     float* scr = work.getWritePointer (5);
 
     // pre-EQ analyzer
-    for (int i = 0; i < n; ++i) scr[i] = 0.5f * (L[i] + R[i]);
-    preFifo.push (scr, n);
-    if (scL != nullptr)
-    {
-        for (int i = 0; i < n; ++i) scr[i] = 0.5f * (scL[i] + scR[i]);
-        scFifo.push (scr, n);
-    }
+    preFifo.push (L, R, n);
+    if (scL != nullptr) scFifo.push (scL, scR, n);
+
+    if (satFirst) drive.process (L, R, n);   // console saturation in front of the EQ (off = digital)
 
     // T/S split (transient + sustain == input); off = whole signal in one stream
     if (tsWasOn)
@@ -378,7 +366,7 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
     {
         const int len = juce::jmin (kSub, n - off);
         for (auto& b : bands)
-            b.process (tL + off, tR + off, sL + off, sR + off, len, ! linear,
+            b.process (tL + off, tR + off, sL + off, sR + off, len, ! linear, tsWasOn,
                        scL != nullptr ? scL + off : nullptr, scR != nullptr ? scR + off : nullptr);
     }
 
@@ -413,8 +401,7 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
     else
     {
         if (lastSolo != -1) lastSolo = -1;
-        eqColour.process (L, R, n);   // EQ stage character (off = digital)
-        drive.process (L, R, n);      // preamp drive
+        if (! satFirst) drive.process (L, R, n);
     }
 
     // output gain / auto gain / phase invert
@@ -425,14 +412,16 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
         R[i] *= g;
     }
 
+    for (int c = 0; c < 2; ++c)   // the desk's own meter: straight after the saturation
+        if (drive.getPeak (c) > drivePeak[c].load (std::memory_order_relaxed)) drivePeak[c].store (drive.getPeak (c), std::memory_order_relaxed);
+
     float pl = 0.0f, pr = 0.0f;
     for (int i = 0; i < n; ++i)
     {
-        scr[i] = 0.5f * (L[i] + R[i]);
         pl = juce::jmax (pl, std::abs (L[i]));
         pr = juce::jmax (pr, std::abs (R[i]));
     }
-    postFifo.push (scr, n);
+    postFifo.push (L, R, n);
     if (pl > outPeakL.load (std::memory_order_relaxed)) outPeakL.store (pl, std::memory_order_relaxed);
     if (pr > outPeakR.load (std::memory_order_relaxed)) outPeakR.store (pr, std::memory_order_relaxed);
 }
@@ -511,8 +500,8 @@ void StructQAudioProcessor::setStateInformation (const void* data, int sizeInByt
         if (xml->hasTagName (apvts.state.getType()))
         {
             auto tree = juce::ValueTree::fromXml (*xml);
-            editorWidth.store ((int) tree.getProperty ("uiW", 1120));
-            editorHeight.store ((int) tree.getProperty ("uiH", 660));
+            editorWidth.store ((int) tree.getProperty ("uiW", 1150));
+            editorHeight.store ((int) tree.getProperty ("uiH", 690));
             // older sessions without the T/S switch: turn it on if any band used T/S placement
             if (! tree.getChildWithProperty ("id", ID::tsOn).isValid())
             {
@@ -528,10 +517,21 @@ void StructQAudioProcessor::setStateInformation (const void* data, int sizeInByt
                 t.setProperty ("value", used ? 1.0 : 0.0, nullptr);
                 tree.appendChild (t, nullptr);
             }
+            // sessions from before the oversampling setting keep their sound
+            if (! tree.getChildWithProperty ("id", ID::satQuality).isValid())
+            {
+                juce::ValueTree t ("PARAM");
+                t.setProperty ("id", ID::satQuality, nullptr);
+                t.setProperty ("value", 1.0, nullptr);
+                tree.appendChild (t, nullptr);
+            }
             apvts.replaceState (tree);
+            undoManager.clearUndoHistory();
         }
     }
 }
+
+float StructQAudioProcessor::takeDrivePeak (int ch) noexcept { return drivePeak[ch].exchange (0.0f); }
 
 float StructQAudioProcessor::takeOutputPeak (int ch) noexcept
 {

@@ -217,9 +217,294 @@ void ValueLabel::paint (juce::Graphics& g)
         g.setColour (juce::Colours::white.withAlpha (0.07f));
         g.fillRoundedRectangle (r.reduced (0.5f, 3.0f), 3.0f);
     }
-    g.setColour (over ? Colours::text : Colours::text.withAlpha (0.85f));
-    g.setFont (uiFont (11.5f));
-    g.drawText (getTextFromValue (getValue()), r.reduced (3.0f, 0.0f), justification, false);
+    g.setColour (isAnalogTheme() ? shelfInk() : Colours::text);
+    g.setFont (uiFont (13.4f));
+    crispText (g, getTextFromValue (getValue()), r.reduced (3.0f, 0.0f), justification);
+}
+
+// ------------------------------------------------------------------ MiniKnob
+MiniKnob::MiniKnob (const juce::String& name)
+{
+    setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+    setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    setRotaryParameters (juce::MathConstants<float>::pi * 1.222f, juce::MathConstants<float>::pi * 2.778f, true);
+    setMouseDragSensitivity (200);
+    getProperties().set (inlineName, name);
+}
+
+void MiniKnob::mouseDoubleClick (const juce::MouseEvent&)
+{
+    if (! isEnabled()) return;
+    editor = std::make_unique<juce::TextEditor>();
+    editor->setFont (uiFont (12.5f));
+    editor->setText (getTextFromValue (getValue()), false);
+    editor->setBounds (getLocalBounds().withTrimmedLeft (getHeight()).reduced (0, 1));
+    addAndMakeVisible (*editor);
+    editor->grabKeyboardFocus();
+    editor->selectAll();
+    auto finish = [this] (bool apply)
+    {
+        if (editor == nullptr) return;
+        auto e = std::move (editor);   // a focus change while closing must not run this twice
+        if (apply && e->getText().containsAnyOf ("0123456789"))
+        {
+            if (onType) onType();
+            setValue (getValueFromText (e->getText()), juce::sendNotificationSync);
+        }
+        juce::MessageManager::callAsync ([p = std::shared_ptr<juce::TextEditor> (std::move (e))] {});   // delete after its callback
+        repaint();
+    };
+    editor->onReturnKey = [finish] { finish (true); };
+    editor->onFocusLost = [finish] { finish (true); };
+    editor->onEscapeKey = [finish] { finish (false); };
+}
+
+// ------------------------------------------------------------------ LevelMeter
+LevelMeter::LevelMeter()
+{
+    setOpaque (true);
+    setTooltip ("Output level (click to reset the peak)");
+}
+
+void LevelMeter::push (float l, float r, int frames)
+{
+    const float in[2] { l, r };
+    for (int c = 0; c < 2; ++c)
+    {
+        const float db = in[c];
+        level[c] = db > level[c] ? db : juce::jmax (db, level[c] - 0.9f * (float) frames);
+        if (db >= hold[c]) { hold[c] = db; holdCounter[c] = 60; }
+        else if ((holdCounter[c] -= frames) <= 0) hold[c] = juce::jmax (level[c], hold[c] - 0.6f * (float) frames);
+        maxPeak = juce::jmax (maxPeak, db);
+    }
+    // repaint only when something visible moved (quarter dB steps)
+    bool changed = false;
+    for (int i = 0; i < 4; ++i)
+    {
+        const int v = juce::roundToInt (juce::jlimit (-48.0f, 6.0f, i < 2 ? level[i] : hold[i - 2]) * 4.0f);
+        if (v != shown[i]) { shown[i] = v; changed = true; }
+    }
+    if (changed) repaint();
+}
+
+void LevelMeter::paintLamps (juce::Graphics& g, juce::Rectangle<float> r, bool on)
+{
+    using juce::Colour;
+    const bool led = currentTheme() == DeskStyle::British;
+    const int n = led ? 40 : 22;
+    const float gap = 4.0f, w = (r.getWidth() - gap) * 0.5f, sg = led ? 2.4f : 4.0f, sh = (r.getHeight() - sg * (float) (n - 1)) / (float) n;
+    g.fillAll (Colour (0xff0b0b0b));
+    for (int c = 0; c < 2; ++c)
+        for (int i = 0; i < n; ++i)
+        {
+            const auto s = juce::Rectangle<float> (r.getX() + (float) c * (w + gap), r.getBottom() - (float) (i + 1) * sh - (float) i * sg, w, sh);
+            const float q = (float) i / (float) n;
+            if (led)
+                g.setColour (Colour (q >= 0.9f ? (on ? 0xfffff1cf : 0xff35322b) : q >= 0.68f ? (on ? 0xffffb53a : 0xff33270f) : (on ? 0xff63c46d : 0xff152a18)));
+            else if (on)
+                g.setGradientFill (juce::ColourGradient (Colour (q >= 0.82f ? 0xffffffff : 0xffffe2a0), s.getCentreX(), s.getCentreY(),
+                                                         Colour (q >= 0.82f ? 0xffffe9bd : 0xffe79a34), s.getCentreX() + sh * 0.7f, s.getCentreY(), true));
+            else
+                g.setColour (Colour (0xff33291a));
+            g.fillRoundedRectangle (s, led ? 1.0f : 3.0f);
+        }
+}
+
+void LevelMeter::paint (juce::Graphics& g)
+{
+    applyThemeFor (*this);
+    using juce::Colour;
+    const auto style = currentTheme();
+    if (std::exchange (lampStyle, style) != style) lampsOn = lampsOff = {};
+    auto r = getLocalBounds().toFloat();
+    if (style == DeskStyle::British || style == DeskStyle::ClassA)
+        drawKept (g, lampsOff, getLocalBounds(), true, [&] (juce::Graphics& k) { paintLamps (k, r.reduced (9.0f), false); });
+    else
+        g.fillAll (Colour (style == DeskStyle::Digital ? 0xff15181b : 0xff0b0b0b));
+    const auto clip = Colour (0xffff5a4a);
+
+    if (style == DeskStyle::Digital)
+    {
+        const auto top = r.removeFromTop ((float) topSpace);
+        const auto text = maxPeak < -99.0f ? juce::String ("-inf") : juce::String (maxPeak, 1);
+        if (std::exchange (peakText, text) != text) peakPicture = {};
+        drawKept (g, peakPicture, top.toNearestInt(), true, [&] (juce::Graphics& k)
+        {
+            k.fillAll (Colour (0xff15181b));
+            k.setColour (maxPeak > 0.0f ? clip : juce::Colours::white);
+            k.setFont (uiFont (13.4f));
+            crispText (k, text, top, juce::Justification::centredTop);
+        });
+    }
+    else
+        r = r.reduced (9.0f);
+
+    const float gap = style == DeskStyle::Digital ? 3.0f : 4.0f;
+    if (style == DeskStyle::Digital) r = r.withSizeKeepingCentre (25.0f, r.getHeight());
+    const float w = (r.getWidth() - gap) * 0.5f, h = r.getHeight();
+    auto pos = [] (float db) { return juce::jlimit (0.0f, 1.0f, (db + 48.0f) / 48.0f); };
+
+    for (int c = 0; c < 2; ++c)
+    {
+        const auto bar = juce::Rectangle<float> (r.getX() + (float) c * (w + gap), r.getY(), w, h);
+        const float v = pos (level[c]);
+        const bool over = hold[c] > 0.0f;
+        if (style == DeskStyle::British || style == DeskStyle::ClassA)
+        {
+            // the pictures of all lamps off and on, cut in the gap above the last lit one
+            const bool led = style == DeskStyle::British;                     // LED ladder / round-cornered lamps
+            const int n = led ? 40 : 22, lit = (int) std::ceil (v * (float) n);
+            const float sg = led ? 2.4f : 4.0f, sh = (h - sg * (float) (n - 1)) / (float) n;
+            {
+                juce::Graphics::ScopedSaveState state (g);
+                const int cut = juce::roundToInt (bar.getBottom() - (float) lit * (sh + sg) + sg * 0.5f);
+                g.reduceClipRegion (juce::Rectangle<int>::leftTopRightBottom (c == 0 ? 0 : juce::roundToInt (bar.getX() - gap * 0.5f), lit > 0 ? cut : getHeight(),
+                                                                              c == 0 ? juce::roundToInt (bar.getRight() + gap * 0.5f) : getWidth(), getHeight()));
+                drawKept (g, lampsOn, getLocalBounds(), true, [&] (juce::Graphics& k) { paintLamps (k, r, true); });
+            }
+            if (over)
+            {
+                g.setColour (clip);
+                g.fillRoundedRectangle (bar.withHeight (sh), led ? 1.0f : 3.0f);
+            }
+        }
+        else if (style == DeskStyle::Abbey)                                  // light columns behind cream glass
+        {
+            g.setColour (Colour (0xff2b271d));
+            g.fillRoundedRectangle (bar, 1.5f);
+            g.setGradientFill (juce::ColourGradient (Colour (0xfffff6d8), 0, bar.getBottom() - h * v, Colour (0xffecc877), 0, bar.getBottom(), false));
+            g.fillRoundedRectangle (bar.withTop (bar.getBottom() - h * v), 1.5f);
+            if (over) { g.setColour (clip); g.fillRoundedRectangle (bar.withHeight (h / 24.0f), 1.5f); }
+            g.setColour (Colour (0xff0b0b0b).withAlpha (0.7f));
+            for (int i = 1; i < 24; ++i)
+            {
+                const float t = i % 3 ? 0.6f : 1.4f;
+                g.fillRect (bar.getX(), bar.getY() + h * (float) i / 24.0f - t * 0.5f, w, t);
+            }
+        }
+        else
+        {
+            g.setColour (Colour (0xff0c0e10));
+            g.fillRect (bar);
+            g.setGradientFill (juce::ColourGradient (Colour (0xfff1d56b), 0, bar.getBottom() - h * v, Colour (0xff5fb98f), 0, bar.getBottom(), false));
+            g.fillRect (bar.withTop (bar.getBottom() - h * v));
+            if (hold[c] > -48.0f)
+            {
+                g.setColour (over ? clip : Colour (0xffe9eef0));
+                g.fillRect (bar.getX(), juce::jmin (bar.getBottom() - h * pos (hold[c]), bar.getBottom() - 1.6f), w, 1.6f);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ VuMeter
+namespace
+{
+    // -24 dBFS .. 0 dBFS, the needle moves in proportion to the level itself (not to its dB value)
+    float vuPosition (float gain) noexcept { return juce::jlimit (0.0f, 1.0f, (gain - 0.0631f) / (1.0f - 0.0631f)); }
+}
+
+VuMeter::VuMeter() { setTooltip ("Console output level, after Drive and Trim (peak, dBFS)"); }
+
+void VuMeter::push (float l, float r)
+{
+    const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    const float dt = (float) juce::jlimit (0.0, 0.1, now - lastTime);
+    lastTime = now;
+    const float rise = 1.0f - std::exp (-dt / 0.025f), fall = std::pow (10.0f, -26.5f * dt / 20.0f);
+    const float in[2] { l, r };
+    bool changed = false;
+    for (int c = 0; c < 2; ++c)
+    {
+        const float x = juce::jmin (1.0f, in[c]);
+        level[c] = x > level[c] ? level[c] + (x - level[c]) * rise : juce::jmax (x, level[c] * fall);
+        const int v = juce::roundToInt (vuPosition (level[c]) * 300.0f);
+        if (v != shown[c]) { shown[c] = v; changed = true; }
+    }
+    if (changed) repaint();
+}
+
+void VuMeter::paintDial (juce::Graphics& g)
+{
+    using juce::Colour;
+    const auto style = currentTheme();
+    const auto face = Colour (style == DeskStyle::ClassA ? 0xfff3dca6 : style == DeskStyle::Abbey ? 0xffebebe8 : 0xffe6e1d0);
+    const auto ink = Colour (0xff25221c), red = Colour (0xffb5362b);
+    const float gap = 4.0f, w = ((float) getWidth() - gap) * 0.5f, h = (float) getHeight();
+
+    for (int c = 0; c < 2; ++c)
+    {
+        const auto r = juce::Rectangle<float> ((float) c * (w + gap), 0.0f, w, h);
+        g.setColour (Colour (0xff0b0b0b));
+        g.fillRoundedRectangle (r, 3.0f);
+        const auto in = r.reduced (1.5f);
+        // a small lamp behind the scale: hot in the middle, amber towards the corners
+        const auto glow = style == DeskStyle::ClassA ? Colour (0xffffe39a) : style == DeskStyle::Abbey ? Colour (0xfffff3cf) : Colour (0xffffeab0);
+        const auto rim = style == DeskStyle::ClassA ? Colour (0xffa8641c) : style == DeskStyle::Abbey ? Colour (0xffa98a55) : Colour (0xffab7a34);
+        juce::ColourGradient lamp (glow.brighter (0.35f), 0.0f, 0.0f, rim, 1.0f, 0.0f, true);
+        lamp.addColour (0.30, glow);
+        lamp.addColour (0.62, face.interpolatedWith (glow, 0.35f).interpolatedWith (rim, 0.18f));
+        juce::FillType light (lamp);
+        light.transform = juce::AffineTransform::scale (in.getWidth() * 0.60f, in.getHeight() * 1.12f).translated (in.getCentreX(), in.getBottom() - in.getHeight() * 0.26f);
+        g.setFillType (light);
+        g.fillRoundedRectangle (in, 2.0f);
+        // the frame shades the glass, the lamp shines onto the frame below
+        g.setGradientFill (juce::ColourGradient (juce::Colours::black.withAlpha (0.34f), 0, in.getY(), juce::Colours::transparentBlack, 0, in.getY() + 6.0f, false));
+        g.fillRoundedRectangle (in, 2.0f);
+        g.setColour (glow.withAlpha (0.55f));
+        g.fillRect (in.getX() + in.getWidth() * 0.2f, r.getBottom() - 1.4f, in.getWidth() * 0.6f, 0.8f);
+
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (in.toNearestInt());
+        const float radius = h * 1.9f;
+        const juce::Point<float> pivot (r.getCentreX(), r.getY() + 12.5f + radius);
+        const float swing = std::asin (juce::jmin (0.95f, (w * 0.5f - 12.0f) / radius));
+        auto at = [&] (float p, float rad) { return pivot.getPointOnCircumference (rad, (2.0f * p - 1.0f) * swing); };
+        auto dB = [] (float v) { return vuPosition (std::pow (10.0f, v / 20.0f)); };
+
+        juce::Path scale, hot;
+        scale.addCentredArc (pivot.x, pivot.y, radius, radius, 0.0f, -swing, (2.0f * dB (-3.0f) - 1.0f) * swing, true);
+        hot.addCentredArc (pivot.x, pivot.y, radius, radius, 0.0f, (2.0f * dB (-3.0f) - 1.0f) * swing, swing, true);
+        g.setColour (ink); g.strokePath (scale, juce::PathStrokeType (0.9f));
+        g.setColour (red); g.strokePath (hot, juce::PathStrokeType (2.0f));
+
+        g.setFont (uiFont (7.6f, true));
+        for (int v : { -24, -12, -8, -6, -5, -4, -3, -2, -1, 0 })
+        {
+            const float p = dB ((float) v);
+            g.setColour (v >= -3 ? red : ink);
+            g.drawLine ({ at (p, radius), at (p, radius + 2.6f) }, 0.8f);
+            if (v == -5 || v == -4 || v == -2 || v == -1 || v == -10) continue;   // tick only
+            const auto t = at (p, radius + 6.6f);
+            crispText (g, juce::String (-v), juce::Rectangle<float> (t.x - 9.0f, t.y - 4.5f, 18.0f, 9.0f), juce::Justification::centred);
+        }
+    }
+}
+
+void VuMeter::paint (juce::Graphics& g)
+{
+    applyThemeFor (*this);
+    using juce::Colour;
+    if (std::exchange (dialStyle, currentTheme()) != currentTheme()) dial = {};
+    drawKept (g, dial, getLocalBounds(), false, [this] (juce::Graphics& k) { paintDial (k); });
+
+    const float gap = 4.0f, w = ((float) getWidth() - gap) * 0.5f, h = (float) getHeight();
+    for (int c = 0; c < 2; ++c)
+    {
+        const auto r = juce::Rectangle<float> ((float) c * (w + gap), 0.0f, w, h);
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (r.reduced (1.5f).toNearestInt());
+        const float radius = h * 1.9f;
+        const juce::Point<float> pivot (r.getCentreX(), r.getY() + 12.5f + radius);
+        const float swing = std::asin (juce::jmin (0.95f, (w * 0.5f - 12.0f) / radius));
+        auto at = [&] (float p, float rad) { return pivot.getPointOnCircumference (rad, (2.0f * p - 1.0f) * swing); };
+
+        const float p = vuPosition (level[c]);
+        g.setColour (Colour (0x30000000));
+        g.drawLine ({ at (p, radius * 0.5f).translated (1.2f, 0.8f), at (p, radius + 1.5f).translated (1.2f, 0.8f) }, 1.4f);
+        g.setColour (Colour (0xff100e0b));
+        g.drawLine ({ at (p, radius * 0.5f), at (p, radius + 1.5f) }, 1.3f);
+    }
 }
 
 // ------------------------------------------------------------------ ShapeSelector
@@ -237,27 +522,7 @@ ShapeSelector::ShapeSelector() { setTooltip ("Filter shape"); }
 void ShapeSelector::paint (juce::Graphics& g)
 {
     applyThemeFor (*this);
-    auto r = getLocalBounds().toFloat().reduced (0.5f);
-    const bool over = isMouseOver();
-    g.setColour (juce::Colours::white.withAlpha (over ? 0.08f : 0.045f));
-    g.fillRoundedRectangle (r, 5.0f);
-    g.setColour (juce::Colours::white.withAlpha (0.07f));
-    g.drawRoundedRectangle (r, 5.0f, 1.0f);
-
-    auto iconArea = r.removeFromLeft (34.0f).reduced (7.0f, r.getHeight() * 0.28f);
-    drawFilterShapeIcon (g, iconArea, shape, accent, 1.7f);
-
-    g.setColour (Colours::text);
-    g.setFont (uiFont (12.0f, true));
-    g.drawText (shapeName (shape), r.withTrimmedRight (16.0f), juce::Justification::centredLeft);
-
-    const float ax = r.getRight() - 9.0f, ay = r.getCentreY();
-    juce::Path chevron;
-    chevron.startNewSubPath (ax - 3.5f, ay - 1.5f);
-    chevron.lineTo (ax, ay + 2.0f);
-    chevron.lineTo (ax + 3.5f, ay - 1.5f);
-    g.setColour (Colours::textDim);
-    g.strokePath (chevron, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    drawKey (g, getLocalBounds().toFloat(), shapeName (shape), false, true, isMouseOver(), false, true);
 }
 
 void ShapeSelector::mouseDown (const juce::MouseEvent&)
@@ -268,7 +533,7 @@ void ShapeSelector::mouseDown (const juce::MouseEvent&)
         juce::Image img (juce::Image::ARGB, 56, 32, true);
         {
             juce::Graphics g (img);
-            drawFilterShapeIcon (g, { 6.0f, 8.0f, 44.0f, 16.0f }, (FilterType) i, i == (int) shape ? accent : Colours::text, 3.0f);
+            drawFilterShapeIcon (g, { 6.0f, 8.0f, 44.0f, 16.0f }, (FilterType) i, i == (int) shape ? accent : Colours::popupText, 3.0f);
         }
         auto d = std::make_unique<juce::DrawableImage>();
         d->setImage (img);
@@ -329,36 +594,9 @@ int SegmentedControl::indexAt (juce::Point<float> p) const
 void SegmentedControl::paint (juce::Graphics& g)
 {
     applyThemeFor (*this);
-    auto r = getLocalBounds().toFloat().reduced (0.5f);
-    const float rad = r.getHeight() * 0.5f;
-    g.setColour (juce::Colours::black.withAlpha (0.30f));
-    g.fillRoundedRectangle (r, rad);
-    g.setColour (juce::Colours::white.withAlpha (0.06f));
-    g.drawRoundedRectangle (r, rad, 1.0f);
-
+    const auto r = getLocalBounds().toFloat();
     for (int i = 0; i < items.size(); ++i)
-    {
-        auto seg = segmentBounds (i, r);
-        const auto col = i < colours.size() ? colours[i] : Colours::accent;
-        if (i == selected)
-        {
-            auto pill = seg.reduced (2.0f);
-            g.setColour (col.withAlpha (0.22f));
-            g.fillRoundedRectangle (pill, pill.getHeight() * 0.5f);
-            g.setColour (col.withAlpha (0.65f));
-            g.drawRoundedRectangle (pill, pill.getHeight() * 0.5f, 1.0f);
-        }
-        else if (i == hover)
-        {
-            auto pill = seg.reduced (2.0f);
-            g.setColour (juce::Colours::white.withAlpha (0.05f));
-            g.fillRoundedRectangle (pill, pill.getHeight() * 0.5f);
-        }
-
-        g.setColour (i == selected ? col.brighter (0.4f) : (i == hover ? Colours::text : Colours::textDim));
-        g.setFont (uiFont (11.5f, i == selected));
-        g.drawText (items[i], seg, juce::Justification::centred, false);
-    }
+        drawKey (g, segmentBounds (i, r), items[i], i == selected, true, i == hover, false);
 }
 
 void SegmentedControl::mouseDown (const juce::MouseEvent& e)

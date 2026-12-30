@@ -23,12 +23,15 @@ namespace ID
     static constexpr const char* gainScale  = "gain_scale";
     static constexpr const char* driveAmt   = "drive_amt";
     static constexpr const char* driveType  = "drive_type";
+    static constexpr const char* driveTrim  = "drive_trim";
     static constexpr const char* driveMix   = "drive_mix";
     static constexpr const char* anaRes     = "ana_res";
     static constexpr const char* anaSpeed   = "ana_speed";
     static constexpr const char* anaFreeze  = "ana_freeze";
     static constexpr const char* anaRange   = "ana_range";
     static constexpr const char* analogEq   = "analog_eq";
+    static constexpr const char* satOrder   = "sat_order";
+    static constexpr const char* satQuality = "sat_os";
     static constexpr const char* tsOn       = "ts_on";
 }
 
