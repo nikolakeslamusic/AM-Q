@@ -38,6 +38,14 @@ cmake --build build --config Release
 On macOS, `build.command` does everything (downloads CMake + JUCE, builds a universal binary, installs, makes the `.pkg`).
 On Windows, GitHub Actions builds the VST3 and the Inno Setup installer (`win-installer/AMKEQ.iss`) on every push.
 
+## AM Console
+The console section of AM-Q as a small plugin of its own (three consoles, Drive, Trim, Mix, oversampling), in the folder `AM-Console`. It compiles the same saturation files as AM-Q, so both sound the same. Downloads are on [Gumroad](https://onderyigitturk.gumroad.com) too.
+
+```bash
+cmake -S AM-Console -B AM-Console/build -DCMAKE_BUILD_TYPE=Release
+cmake --build AM-Console/build --config Release
+```
+
 ## Known issues
 - No AAX (Pro Tools) version.
 - The transient / sustain detector is a simple real-time one; on dense material the separation is far from perfect.
