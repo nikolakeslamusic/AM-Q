@@ -10,7 +10,7 @@
 #include "DSP/ConsoleDrive.h"
 
 
-/** Undo: one step = one whole action (a drag, a click, a run of the mouse wheel, a preset, an A/B switch).
+/** Undo: one step = one whole action (a drag, a click, a run of the mouse wheel, an A/B switch).
     Only changes made in the window are recorded, automation is not. Holds both A/B settings. */
 class SnapshotUndo : private juce::AudioProcessorParameter::Listener
 {
@@ -192,8 +192,12 @@ public:
     sq::AnalyzerFifo preFifo, postFifo, scFifo;
 
     sq::BandParams getBandParams (int band) const noexcept;
-    float getBandDynamicOffset (int band) const noexcept { return bands[(size_t) band].getDynamicGainOffset(); }
-    float getTransientActivity() const noexcept { return tsActivity.load (std::memory_order_relaxed); }
+    float getBandDynamicOffset (int band) const noexcept { return trail[trailSlot (shownSample)][(size_t) band].gain.load (std::memory_order_relaxed); }
+    /** The level the dynamics of a band hear, in dB. */
+    float getBandLevel (int band) const noexcept { return trail[trailSlot (shownSample)][(size_t) band].level.load (std::memory_order_relaxed); }
+    /** GUI, once per picture: hosts work in blocks that can be longer than a picture; what the two above give
+        runs through them at the speed of the sound. */
+    void advanceShown (double seconds) noexcept;
     /** GUI: returns the peak since the last call and resets it. */
     float takeOutputPeak (int ch) noexcept;
     /** The same for the output of the console saturation (after its trim). */
@@ -224,7 +228,12 @@ private:
         std::atomic<float>* slope = nullptr;  std::atomic<float>* chan = nullptr;
         std::atomic<float>* place = nullptr;  std::atomic<float>* dyn = nullptr;
         std::atomic<float>* thr = nullptr;    std::atomic<float>* range = nullptr;
-        std::atomic<float>* sc = nullptr;
+        std::atomic<float>* sc = nullptr;     std::atomic<float>* autoDyn = nullptr;
+        std::atomic<float>* below = nullptr;  std::atomic<float>* att = nullptr;
+        std::atomic<float>* rel = nullptr;    std::atomic<float>* ratio = nullptr;
+        std::atomic<float>* knee = nullptr;   std::atomic<float>* look = nullptr;
+        std::atomic<float>* amt = nullptr;    std::atomic<float>* adur = nullptr;
+        std::atomic<float>* sdur = nullptr;   std::atomic<float>* classic = nullptr;
     };
 
     void processChunk (float* L, float* R, const float* scL, const float* scR, int n) noexcept;
@@ -256,17 +265,37 @@ private:
     std::array<sq::BandParams, sq::kNumBands> lastParams;
     sq::TransientSplitter splitter;
     sq::LinearPhaseEngine lpEngine;
+    int settling = 0;               // samples until the linear phase filters stand still
+    double offlineWait = 0.0;
     sq::LPSnapshot lastSnapshot;
     bool snapshotValid = false;
 
-    juce::AudioBuffer<float> work; // 0 tL, 1 tR, 2 sL, 3 sR, 4 mono R, 5 scratch, 6-9 solo copies
+    juce::AudioBuffer<float> work; // 0 tL, 1 tR, 2 sL, 3 sR, 4 mono R, 6-9 solo copies
+    juce::AudioBuffer<float> onset, masks;                      // size of the hits; [band] its part of the signal
+    std::array<sq::HitMask, sq::kNumBands> hitMasks;
+    std::array<bool, sq::kNumBands> hadMask {};
+
+    juce::AudioBuffer<float> history;                           // the last 20 ms and the chunk: L, R, side-chain L, R
+    int lookMax = 960, historyLen = 0, historyFill = 0;
+    bool lookOn = false;
+    float lookMix = 0.0f;
+    bool needsLookahead() const noexcept;
+
+    // the dynamics of the last moments, a step every 128 samples
+    struct Step { std::atomic<float> gain { 0.0f }, level { -100.0f }; };
+    std::array<std::array<Step, sq::kNumBands>, 256> trail;
+    std::atomic<juce::int64> trailEnd { 0 };                    // samples written so far
+    std::atomic<int> hostBlock { 512 };
+    double shownSample = 0.0;
+    static size_t trailSlot (double sample) noexcept { return (size_t) ((juce::int64) sample / 128) % 256; }
+
     int chunkCap = 512;
     double fs = 48000.0;
     int lastMode = -1;
 
     juce::SmoothedValue<float> outGainSm, gTSm, gSSm;
     std::atomic<bool> scConnected { false };
-    std::atomic<float> autoGainDB { 0.0f }, tsActivity { 0.0f }, outPeakL { 0.0f }, outPeakR { 0.0f };
+    std::atomic<float> autoGainDB { 0.0f }, outPeakL { 0.0f }, outPeakR { 0.0f };
     std::atomic<float> drivePeak[2] { { 0.0f }, { 0.0f } };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StructQAudioProcessor)

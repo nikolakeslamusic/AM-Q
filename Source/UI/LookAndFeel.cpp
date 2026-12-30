@@ -830,7 +830,7 @@ void StructQLookAndFeel::drawComboBox (juce::Graphics& g, int width, int height,
         drawShelfButton (g, juce::Rectangle<int> (width, height).toFloat(), {}, false, false, box.isEnabled(), box.isMouseOver (true), true);
         return;
     }
-    drawKey (g, juce::Rectangle<int> (width, height).toFloat(), {}, false, box.isEnabled(), box.isMouseOver (true), down, true);
+    drawKey (g, juce::Rectangle<int> (width, height).toFloat(), {}, (bool) box.getProperties().getWithDefault ("lit", false), box.isEnabled(), box.isMouseOver (true), down, true);
 }
 
 void StructQLookAndFeel::positionComboBoxText (juce::ComboBox& box, juce::Label& label)

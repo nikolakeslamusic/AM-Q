@@ -1,4 +1,5 @@
 #include "EQBand.h"
+#include "FastMath.h"
 #include <algorithm>
 #include <cmath>
 
@@ -20,15 +21,17 @@ void EQBand::prepare (double sampleRate)
     fs = sampleRate;
     envA = std::exp (-1.0 / (0.003 * fs));
     envR = std::exp (-1.0 / (0.080 * fs));
+    dynamics.prepare (fs);
     reset();
 }
 
 void EQBand::resetStates() noexcept
 {
-    cur.st = {};
+    cur.st = cur.farSt = {};
     fadeLen = 0;
     detS[0].reset();
     detS[1].reset();
+    dynamics.reset();
 }
 
 void EQBand::reset()
@@ -40,7 +43,7 @@ void EQBand::reset()
     first = true;
     wasEngaged = false;
     designedType = -1;
-    detType = -1;
+    detType = dynType = -1;
 }
 
 LPBandSpec EQBand::getLPSpec() const noexcept
@@ -49,21 +52,38 @@ LPBandSpec EQBand::getLPSpec() const noexcept
     s.engaged = target.active && ! target.bypass;
     s.spec.type = target.type;
     s.spec.freq = sFreq;
-    s.spec.gainDB = sGain + curDyn;
+    const bool blend = target.dyn && ! target.classic && typeHasGain (target.type);
+    s.spec.gainDB = blend ? sGain : sGain + curDyn;
+    if (blend) { s.range = sRange; s.change = curDyn; }
     s.spec.q = sQ;
     s.spec.slopeIndex = target.slope;
     s.ch = target.ch;
     s.pl = target.pl;
+    s.own = target.ownSplit();
+    s.sens = target.sens;
+    s.dur = target.dur;
     return s;
 }
 
-void EQBand::filterStream (Voice& voice, float* L, float* R, int n, int si) const noexcept
+void EQBand::filterStream (Voice& voice, const double* share, float* L, float* R, int n, int si) const noexcept
 {
     auto& states = voice.st[(size_t) si];
     const auto run = [&] (Stereo* x)
     {
+        Stereo y[64];
+        if (voice.blend)
+        {
+            std::copy (x, x + n, y);
+            for (int k = 0; k < voice.farNum; ++k)
+                voice.farSt[(size_t) si][(size_t) k].process (y, n, voice.farSvf[(size_t) k]);
+        }
         for (int k = 0; k < voice.num; ++k)
             states[(size_t) k].process (x, n, voice.svf[(size_t) k]);
+        if (voice.blend)
+        {
+            for (int i = 0; i < n; ++i)
+                x[i] = x[i] + Stereo (share != nullptr ? share[i] : voice.share) * (y[i] - x[i]);
+        }
     };
     Stereo x[64];
 
@@ -97,15 +117,15 @@ void EQBand::render (float* L, float* R, int n, int si) noexcept
 {
     if (fadeLen == 0)
     {
-        filterStream (cur, L, R, n, si);
+        filterStream (cur, liveShare ? share : nullptr, L, R, n, si);
         return;
     }
 
     float oldL[64], oldR[64];
     std::copy (L, L + n, oldL);
     std::copy (R, R + n, oldR);
-    filterStream (prev, oldL, oldR, n, si);
-    filterStream (cur, L, R, n, si);
+    filterStream (prev, nullptr, oldL, oldR, n, si);
+    filterStream (cur, liveShare ? share : nullptr, L, R, n, si);
 
     for (int i = 0; i < n; ++i)
     {
@@ -117,7 +137,8 @@ void EQBand::render (float* L, float* R, int n, int si) noexcept
 }
 
 void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool doFilter, bool split,
-                      const float* scL, const float* scR) noexcept
+                      const float* scL, const float* scR, const float* mask,
+                      const float* aheadL, const float* aheadR) noexcept
 {
     const BandParams& p = target;
 
@@ -136,19 +157,22 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
 
     if (! wasEngaged || first)
     {
-        sFreq = p.freq; sGain = p.gain; sQ = p.q;
+        sFreq = p.freq; sGain = p.gain; sQ = p.q; sRange = p.range;
         resetStates();
         env = 0.0;
         wasEngaged = true;
         first = false;
         lastCh = p.ch;
         lastPl = p.pl;
+        lastOwn = p.ownSplit();
+        lastClassic = p.classic;
         designedType = -1;
     }
 
-    if (p.ch != lastCh || p.pl != lastPl)
+    if (p.ch != lastCh || p.pl != lastPl || p.ownSplit() != lastOwn)
     {
         resetStates();
+        lastOwn = p.ownSplit();
         lastCh = p.ch;
         lastPl = p.pl;
     }
@@ -163,10 +187,11 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
     const bool startFade = doFilter && fadeLen == 0 && designedType >= 0 && (newShape || bigJump);
     const bool holdOld = doFilter && fadeLen > 0 && (newShape || bigJump);      // next fade starts when this one is done
 
-    if (moving || sGain != p.gain)
+    if (moving || sGain != p.gain || sRange != p.range)
     {
         const double k = startFade ? 1.0 : holdOld ? 0.0 : 1.0 - std::exp (-(double) n / (fs * 0.012));
         sGain += ((double) p.gain - sGain) * k;
+        sRange += ((double) p.range - sRange) * k;
         if (moving)
         {
             sFreq = std::exp (std::log (sFreq) + (std::log ((double) std::max (p.freq, 1.0f)) - std::log (sFreq)) * k);
@@ -175,6 +200,7 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
     }
 
     if (std::abs (sGain - p.gain) < 1.0e-4) sGain = p.gain;
+    if (std::abs (sRange - p.range) < 1.0e-4) sRange = p.range;
 
     // ---- dynamic EQ ----
     double dyn = 0.0;
@@ -186,16 +212,49 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
             detF = sFreq; detQ = sQ; detType = (int) p.type;
         }
 
-        const bool external = p.sc && scL != nullptr && scR != nullptr;
+        const bool external = p.sc && scL != nullptr && scR != nullptr, own = p.ownSplit() && mask != nullptr;
+        if (p.classic != lastClassic) { lastClassic = p.classic; dynamics.reset(); env = 0.0; }
+        if (! p.classic)
+        {
+            if (detF != dynF || detQ != dynQ || detType != dynType)
+            {
+                dynamics.setDetector (FilterDesign::dynamicsDetector (p.type, sFreq, sQ, fs), p.type);
+                dynF = detF; dynQ = detQ; dynType = detType;
+            }
+            dynamics.setParameters (p, sFreq, sQ);
+        }
+        const double part = std::abs (sRange) < 1.0e-3 ? 0.0 : 1.0 / (fastGain (sRange) - 1.0);       // see dynamicShare
+        double lastGain = 0.0, lastShare = 0.0;
         for (int i = 0; i < n; ++i)
         {
             float l, r;
             if (external)      { l = scL[i]; r = scR[i]; }
+            else if (aheadL != nullptr) { l = aheadL[i]; r = aheadR[i]; }
+            else if (own)      { l = (tL[i] + sL[i]) * mask[i]; r = (tR[i] + sR[i]) * mask[i]; }
             else switch (p.pl)
             {
                 case Placement::Transient: l = tL[i]; r = tR[i]; break;
                 case Placement::Sustain:   l = sL[i]; r = sR[i]; break;
                 default:                   l = tL[i] + sL[i]; r = tR[i] + sR[i]; break;
+            }
+
+            if (! p.classic)
+            {
+                switch (p.ch)
+                {
+                    case ChannelRoute::Stereo: dynamics.push (l, r); break;
+                    case ChannelRoute::Left:   dynamics.push (l, 0.0); break;
+                    case ChannelRoute::Right:  dynamics.push (0.0, r); break;
+                    case ChannelRoute::Mid:    dynamics.push (0.5 * (l + r), 0.0); break;
+                    case ChannelRoute::Side:   dynamics.push (0.5 * (l - r), 0.0); break;
+                }
+                if (const double g = dynamics.getGain(); g != lastGain)
+                {
+                    lastGain = g;
+                    lastShare = std::clamp ((fastGain (g) - 1.0) * part, -0.1, 1.1);
+                }
+                share[i] = lastShare;
+                continue;
             }
 
             double x = 0.0;
@@ -216,10 +275,11 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
 
         if (! std::isfinite (env)) { env = 0.0; detS[0].reset(); detS[1].reset(); }
 
-        const double levelDB = 20.0 * std::log10 (env + 1.0e-9);
+        const double levelDB = p.classic ? 20.0 * std::log10 (env + 1.0e-9) : dynamics.getLevelDB();
+        level.store ((float) levelDB, std::memory_order_relaxed);
         const double over = levelDB - (double) p.thr;
         const double t = std::clamp (over / 12.0, 0.0, 1.0);
-        dyn = (double) p.range * t;
+        dyn = p.classic ? (double) p.range * t : dynamics.getGain();
     }
     else
     {
@@ -230,11 +290,13 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
     dynOffset.store ((float) dyn, std::memory_order_relaxed);
 
     // ---- coefficient update ----
-    const double eg = sGain + dyn;
+    const bool blend = p.dyn && ! p.classic && typeHasGain (p.type);
+    const double eg = blend ? sGain : sGain + dyn;
     const int tp = (int) p.type;
     const bool structural = tp != designedType || p.slope != designedSlope || startFade;
 
-    if (! holdOld && (structural || std::abs (sFreq - dF) > dF * 1.0e-6 || std::abs (eg - dG) > 1.0e-3 || std::abs (sQ - dQ) > dQ * 1.0e-6))
+    if (! holdOld && (structural || std::abs (sFreq - dF) > dF * 1.0e-6 || std::abs (eg - dG) > 1.0e-3 || std::abs (sQ - dQ) > dQ * 1.0e-6
+                       || blend != cur.blend || (blend && std::abs (sRange - dR) > 1.0e-3)))
     {
         FilterSpec spec;
         spec.type = p.type;
@@ -254,33 +316,64 @@ void EQBand::process (float* tL, float* tR, float* sL, float* sR, int n, bool do
         cur.num = sections.num;
         for (int i = 0; i < sections.num; ++i)
             cur.svf[(size_t) i] = SvfCoeffs (sections.s[(size_t) i]);
+        if (blend)
+        {
+            spec.gainDB = sGain + sRange;
+            const SectionSet far = FilterDesign::design (spec, fs);
+            cur.farNum = far.num;
+            for (int i = 0; i < far.num; ++i)
+                cur.farSvf[(size_t) i] = SvfCoeffs (far.s[(size_t) i]);
+        }
 
         if (structural)
             cur.st = {};
+        if (structural || blend != cur.blend)
+        {
+            cur.farSt = {};
+            cur.share = 0.0;
+        }
+        cur.blend = blend;
 
         designedType = tp;
         designedSlope = p.slope;
-        dF = sFreq; dG = eg; dQ = sQ;
+        dF = sFreq; dG = eg; dQ = sQ; dR = sRange;
     }
+    liveShare = blend && cur.blend;
+    if (liveShare) cur.share = share[n - 1];
 
     if (! doFilter)
         return;
 
-    if (p.pl != Placement::Sustain)
+    if (p.ownSplit())
+    {
+        // only the masked part goes through the filter, the change goes back into the signal
+        if (mask == nullptr) return;
+        float pL[64], pR[64], inL[64], inR[64];
+        for (int i = 0; i < n; ++i)
+        {
+            pL[i] = inL[i] = (tL[i] + sL[i]) * mask[i];
+            pR[i] = inR[i] = (tR[i] + sR[i]) * mask[i];
+        }
+        render (pL, pR, n, 0);
+        for (int i = 0; i < n; ++i) { tL[i] += pL[i] - inL[i]; tR[i] += pR[i] - inR[i]; }
+    }
+    else if (p.pl != Placement::Sustain)
         render (tL, tR, n, 0);
     sustainTail = split ? (int) fs : std::max (0, sustainTail - n);
-    if (p.pl != Placement::Transient && sustainTail > 0)
+    if (p.pl != Placement::Transient && ! p.ownSplit() && sustainTail > 0)
         render (sL, sR, n, 1);
 
     if (fadeLen > 0 && (fadePos += n) >= fadeLen)
         fadeLen = 0;
 
     // safety against blow-ups
-    for (const auto& stream : cur.st)
-        if (cur.num > 0 && ! std::isfinite (stream[(size_t) (cur.num - 1)].z1[0] + stream[(size_t) (cur.num - 1)].z1[1]))
-        {
-            resetStates();
-            return;
-        }
+    const auto bad = [] (const auto& streams, int num)
+    {
+        for (const auto& stream : streams)
+            if (num > 0 && ! std::isfinite (stream[(size_t) (num - 1)].z1[0] + stream[(size_t) (num - 1)].z1[1])) return true;
+        return false;
+    };
+    if (bad (cur.st, cur.num) || (cur.blend && bad (cur.farSt, cur.farNum)))
+        resetStates();
 }
 } // namespace sq

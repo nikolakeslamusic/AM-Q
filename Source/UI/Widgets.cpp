@@ -386,8 +386,14 @@ void LevelMeter::paint (juce::Graphics& g)
         {
             g.setColour (Colour (0xff0c0e10));
             g.fillRect (bar);
-            g.setGradientFill (juce::ColourGradient (Colour (0xfff1d56b), 0, bar.getBottom() - h * v, Colour (0xff5fb98f), 0, bar.getBottom(), false));
-            g.fillRect (bar.withTop (bar.getBottom() - h * v));
+            if (barFill.isNull())
+            {
+                barFill = juce::Image (juce::Image::RGB, 1, 256, false);
+                juce::Graphics k (barFill);
+                k.setGradientFill (juce::ColourGradient (Colour (0xfff1d56b), 0, 0, Colour (0xff5fb98f), 0, 256, false));
+                k.fillAll();
+            }
+            if (v > 0.0f) g.drawImage (barFill, bar.withTop (bar.getBottom() - h * v));
             if (hold[c] > -48.0f)
             {
                 g.setColour (over ? clip : Colour (0xffe9eef0));
@@ -555,6 +561,89 @@ void ShapeSelector::mouseDown (const juce::MouseEvent&)
 }
 
 // ------------------------------------------------------------------ SegmentedControl
+// ------------------------------------------------------------------ BarSlider, ThresholdSlider, SideTab
+BarSlider::BarSlider()
+{
+    setSliderStyle (juce::Slider::LinearBar);
+    setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+}
+
+void BarSlider::paint (juce::Graphics& g)
+{
+    applyThemeFor (*this);
+    const float a = isEnabled() ? 1.0f : 0.4f;
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (juce::Colour (0xff0f1215).withMultipliedAlpha (isEnabled() ? 1.0f : 0.6f));
+    g.fillRoundedRectangle (r, 3.0f);
+    const float w = (r.getWidth() - 2.0f) * (float) valueToProportionOfLength (getValue());
+    if (w > 0.5f)
+    {
+        g.setColour (findColour (juce::Slider::rotarySliderFillColourId).withMultipliedSaturation (0.75f).withAlpha (0.6f * a));
+        g.fillRoundedRectangle (r.reduced (1.0f).withWidth (w), 2.0f);
+    }
+    g.setColour (juce::Colours::white.withAlpha ((isMouseOverOrDragging() ? 0.35f : 0.16f) * a));
+    g.drawRoundedRectangle (r, 3.0f, 1.0f);
+    g.setColour (juce::Colours::white.withAlpha (a));
+    g.setFont (uiFont (11.6f));
+    crispText (g, getTextFromValue (getValue()), r, juce::Justification::centred);
+}
+
+ThresholdSlider::ThresholdSlider()
+{
+    setSliderStyle (juce::Slider::LinearBarVertical);
+    setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+}
+
+void ThresholdSlider::paint (juce::Graphics& g)
+{
+    applyThemeFor (*this);
+    const float a = isEnabled() ? 1.0f : 0.4f;
+    const auto r = getLocalBounds().toFloat();
+    const auto lane = r.withSizeKeepingCentre (8.0f, r.getHeight() - 10.0f);
+    g.setColour (juce::Colour (0xff0f1215));
+    g.fillRoundedRectangle (lane.expanded (1.0f), 3.0f);
+    const float h = lane.getHeight() * (float) valueToProportionOfLength (juce::jlimit (getMinimum(), getMaximum(), (double) (fill ? (float) getValue() : level)));
+    if (h > 0.5f)
+    {
+        if (fill) g.setColour (findColour (juce::Slider::rotarySliderFillColourId).withMultipliedAlpha (a));
+        else g.setGradientFill (juce::ColourGradient (juce::Colour (0xffd8b04a), 0, lane.getY(), juce::Colour (0xff4f9a5a), 0, lane.getBottom(), false));
+        g.fillRoundedRectangle (lane.withTop (lane.getBottom() - h), 2.0f);
+    }
+    const float y = lane.getBottom() - lane.getHeight() * (float) valueToProportionOfLength (getValue());
+    if (isEnabled())
+        drawKey (g, { r.getCentreX() - 11.0f, y - 6.0f, 22.0f, 12.0f }, {}, false, true, isMouseOverOrDragging(), false);
+    else
+    {
+        g.setColour (Colours::text.withAlpha (a));
+        g.fillRect (r.getCentreX() - 8.0f, y - 0.5f, 16.0f, 1.0f);
+    }
+}
+
+void SideTab::paintButton (juce::Graphics& g, bool highlighted, bool down)
+{
+    applyThemeFor (*this);
+    auto r = getLocalBounds().toFloat();
+    drawKey (g, r, {}, inUse, isEnabled(), highlighted, down);
+    const auto ink = (inUse ? Colours::keyInkOn : Colours::keyInk).withMultipliedAlpha (isEnabled() ? 1.0f : 0.45f);
+    g.setColour (ink);
+    const juce::Point<float> c (r.getCentreX() - 0.5f, r.getY() + 9.0f);
+    const float d = open == left ? 1.0f : -1.0f;
+    juce::Path chevrons;
+    for (float x : { -2.2f, 2.0f })
+    {
+        chevrons.startNewSubPath (c.x + x - 1.6f * d, c.y - 3.4f);
+        chevrons.lineTo (c.x + x + 1.6f * d, c.y);
+        chevrons.lineTo (c.x + x - 1.6f * d, c.y + 3.4f);
+    }
+    g.strokePath (chevrons, juce::PathStrokeType (1.3f));
+    const auto text = r.withTrimmedTop (15.0f);
+    juce::Graphics::ScopedSaveState state (g);
+    g.addTransform (juce::AffineTransform::rotation (-juce::MathConstants<float>::halfPi, text.getCentreX(), text.getCentreY()));
+    g.setFont (uiFont (9.8f).withExtraKerningFactor (0.04f));
+    g.drawText (getName(), text.withSizeKeepingCentre (text.getHeight(), text.getWidth()), juce::Justification::centred);
+}
+
+// ------------------------------------------------------------------ SegmentedControl
 SegmentedControl::SegmentedControl (juce::StringArray i, juce::Array<juce::Colour> c)
     : items (std::move (i)), colours (std::move (c))
 {
@@ -571,6 +660,8 @@ void SegmentedControl::setSelected (int index, bool notify)
 
 juce::Rectangle<float> SegmentedControl::segmentBounds (int i, juce::Rectangle<float> r) const
 {
+    if (vertical)
+        return r.withHeight (r.getHeight() / (float) items.size()).translated (0.0f, r.getHeight() * (float) i / (float) items.size());
     float total = 0.0f, before = 0.0f;
     for (int k = 0; k < items.size(); ++k)
     {
@@ -586,7 +677,7 @@ int SegmentedControl::indexAt (juce::Point<float> p) const
 {
     const auto r = getLocalBounds().toFloat();
     for (int i = 0; i < items.size(); ++i)
-        if (segmentBounds (i, r).contains (p.x, r.getCentreY()))
+        if (segmentBounds (i, r).contains (vertical ? r.getCentreX() : p.x, vertical ? p.y : r.getCentreY()))
             return i;
     return items.isEmpty() ? -1 : items.size() - 1;
 }

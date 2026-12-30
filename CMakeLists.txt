@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 
-project(StructQ VERSION 1.0.3 LANGUAGES C CXX)
+project(StructQ VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,6 +38,7 @@ target_sources(StructQ PRIVATE
     Source/Parameters.cpp
     Source/DSP/FilterDesign.cpp
     Source/DSP/TransientSplitter.cpp
+    Source/DSP/BandDynamics.cpp
     Source/DSP/EQBand.cpp
     Source/DSP/LinearPhaseEngine.cpp
     Source/UI/LookAndFeel.cpp
@@ -45,7 +46,6 @@ target_sources(StructQ PRIVATE
     Source/UI/EQDisplay.cpp
     Source/UI/BandPanel.cpp
     Source/UI/Widgets.cpp
-    Source/PresetLibrary.cpp
     Source/DSP/ConsoleDrive.cpp
     Source/DSP/Oversampler.cpp)
 

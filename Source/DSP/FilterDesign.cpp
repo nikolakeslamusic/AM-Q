@@ -902,4 +902,17 @@ BiquadCoeffs FilterDesign::detectorCoeffs (FilterType type, double freq, double 
         default:                    return bp2 (x0, std::clamp (q * 0.70710678118654752, 0.15, 20.0));
     }
 }
+
+BiquadCoeffs FilterDesign::dynamicsDetector (FilterType type, double freq, double q, double fs)
+{
+    const bool low = type == FilterType::LowShelf, high = type == FilterType::HighShelf;
+    const double w = kPi * std::clamp (high ? std::min (freq, 10000.0) : freq, 2.0, 0.49 * fs) / fs, g = std::tan (w);
+    double k = 1.0 / (1.0624 * std::clamp (q, 0.025, 6.589));
+    if (! low && ! high) k *= g / w;        // keeps the side below the centre as it is in analogue
+
+    const double d = 1.0 + g * (g + k), a1 = 2.0 * (g * g - 1.0) / d, a2 = (1.0 - g * k + g * g) / d;
+    if (low)  return { g * g / d, 2.0 * g * g / d, g * g / d, a1, a2 };
+    if (high) return { 1.0 / d, -2.0 / d, 1.0 / d, a1, a2 };
+    return { g * k / d, 0.0, -g * k / d, a1, a2 };
+}
 } // namespace sq

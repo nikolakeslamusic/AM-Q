@@ -64,6 +64,7 @@ private:
         sq::BandParams params;
         float dyn = 0.0f, scale = 1.0f;
         std::vector<float> db, dbStatic, dbRange;
+        std::vector<std::complex<double>> still, far;       // the filter at rest and at the end of the dynamic range
     };
 
     float xForFreq (double f) const;
@@ -77,7 +78,6 @@ private:
 
     float raw (const juce::String& id) const;
     juce::uint64 lastPicture = 0;
-    int stillFrames = 0;
     float bandValue (int band, const char* name) const;
     void setBandValue (int band, const char* name, float value);
     void beginGesture (int band, const char* name);
@@ -107,6 +107,7 @@ private:
     juce::Time lastValueTime;
     std::array<bool, sq::kNumBands> valueBands {};
     void showBandMenu (int band);
+    void setMode (int band, int mode);
     void showEmptyMenu();
     void copyBands (bool onlySelected);
     void pasteBands();
@@ -118,8 +119,8 @@ private:
     void rebuildBackground();
     void updateCurveCache (int band, const sq::BandParams&, float dyn);
 
-    void drawSpectrum (juce::Graphics&, juce::Rectangle<float>, const sq::SpectrumAnalyzer&, bool peak, juce::Colour area, juce::Colour line);
-    void drawCurves (juce::Graphics&, juce::Rectangle<float>);
+    juce::Path drawSpectrum (juce::Graphics&, juce::Rectangle<float>, const sq::SpectrumAnalyzer&, bool peak, juce::Colour area) const;
+    void makeFades (juce::Rectangle<float>);
     void drawNodes (juce::Graphics&);
 
     // node label (hover info box with power / solo / delete / menu)
@@ -137,6 +138,8 @@ private:
     int stripCellAt (juce::Point<float>) const;
     void chooseFromStrip (int cell);
     void drawStrip (juce::Graphics&);
+    juce::Rectangle<float> stripCellBounds (int cell) const;
+    int modeOf (int band) const;                        // Static, Dynamic, Transient, Sustain
     int stripBand = -1, stripHover = -1;
     juce::uint32 stripMs = 0;
     bool stripPress = false;            // the current press belongs to the strip
@@ -194,11 +197,24 @@ private:
     static constexpr double curveFs = 768000.0;   // the curves are drawn as the ideal filters, also above half the project's sample rate
     float geomWidth = -1.0f;
     std::array<CurveCache, sq::kNumBands> cache;
-    juce::Image background, overlay;
-    bool overlayChanged = true;
+    juce::Image background, areaFade, lineFade, bandLayer, overlay;
+    double lastPictureTime = 0.0;
+    bool overlayChanged = true, layersLive = false;
     float overlayPixels = 0.0f;
     sq::DeskStyle overlayDesk = sq::DeskStyle::Digital;
-    void drawOverlay (juce::Graphics&, juce::Rectangle<float>);     // curves, nodes, labels
+    void drawBands (juce::Graphics&, juce::Rectangle<float>);       // the curves of the bands
+    void drawOverall (juce::Graphics&, juce::Rectangle<float>);     // the overall curve: moves with the dynamics
+    void drawOverlay (juce::Graphics&, juce::Rectangle<float>);     // nodes, labels
+    std::vector<int> drawingOrder() const;
+    juce::Path curvePath (const std::vector<float>& dB, juce::Rectangle<float>) const;
+
+    // what the picture shows glides to the values: a jump of a setting or of the dynamics becomes a movement
+    struct Shown { bool valid = false; sq::BandParams params; float dyn = 0.0f, dynLead = 0.0f; };
+    std::array<Shown, sq::kNumBands> shown;
+    double lastGlide = 0.0;
+    enum class Glide { None, Dynamics, Settings };
+    Glide glide();
+    sq::BandParams shownParams (int band) const;
     void repaint() { overlayChanged = true; Component::repaint(); }
     float bgRange = -1.0f, bgScale = 0.0f, bgPixels = 0.0f;
     sq::DeskStyle desk = sq::DeskStyle::Digital;   // gives the colours of the graph

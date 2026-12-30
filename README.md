@@ -8,18 +8,18 @@ A free, open-source EQ plugin (VST3 / AU) with a clean digital mode and three an
 
 ## Features
 - 24-band parametric EQ: Bell, Low/High Shelf, Low/High Cut, Notch, Band Pass, Tilt Shelf, slopes 6–96 dB/oct for every shape
-- Zero Latency and Linear Phase modes, dynamic EQ per band (threshold / range, draggable range arrow), mid/side and L/R per band
+- Zero Latency and Linear Phase modes, dynamic EQ per band with the controls of a compressor (automatic, or threshold / ratio / knee / attack / release / lookahead, up or down), mid/side and L/R per band
 - **Analog EQ** with three console models — *British E*, *Class A 73*, *Abbey 12345* — each with its own saturation (fitted to black-box harmonic measurements) and its own look
 - Preamp drive/mix that behaves like a console input gain
-- **T/S Split** (optional, off by default): place bands on the transient or the sustain part of the signal
+- **Transient / Sustain bands**: a band can work on the hits or on the tails only, with its own sensitivity and duration
 - Spectrum analyzer (pre/post), A/B, undo/redo
 
 The control layout is inspired by FabFilter Pro-Q 4 so Pro-Q users can work from muscle memory. AM-Q is **not** affiliated with or endorsed by FabFilter. All product names and trademarks mentioned belong to their respective owners; the console models are only named after the *style* of sound they aim for.
 
 ## Download
-See **[Releases](../../releases)**:
-- macOS (Apple Silicon + Intel): `AM-Q 1.0.3 macOS Installer.pkg` — VST3 + AU
-- Windows (x64): `AM-Q-1.0.3-Windows-Setup.exe` — VST3 (built automatically by GitHub Actions)
+On **[Gumroad](https://onderyigitturk.gumroad.com)**, free or pay what you want (older versions are under [Releases](../../releases)):
+- macOS (Apple Silicon + Intel): `AM-Q 1.1.0 macOS Installer.pkg` — VST3 + AU
+- Windows (x64): `AM-Q-1.1.0-Windows-Setup.exe` — VST3 (built automatically by GitHub Actions)
 
 ### macOS: "unidentified developer"
 The installer is not signed with an Apple Developer ID. Right-click the `.pkg` → **Open** → **Open**. If macOS still blocks it: System Settings → Privacy & Security → **Open Anyway**.
@@ -40,7 +40,7 @@ On Windows, GitHub Actions builds the VST3 and the Inno Setup installer (`win-in
 
 ## Known issues
 - No AAX (Pro Tools) version.
-- The T/S split is a simple real-time detector; on dense material the separation is far from perfect.
+- The transient / sustain detector is a simple real-time one; on dense material the separation is far from perfect.
 - Unsigned binaries (see above).
 
 ## License

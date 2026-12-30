@@ -31,13 +31,33 @@ FilterType curveShape (double f)
 }
 
 /** Bands copied from any AM-Q in this host. */
-constexpr const char* bandFields[] = { "freq", "gain", "q", "type", "slope", "chan", "place", "dyn", "thr", "range", "sc", "bypass" };
+constexpr const char* bandFields[] = { "freq", "gain", "q", "type", "slope", "chan", "place", "dyn", "thr", "range", "sc", "bypass",
+                                      "auto", "below", "att", "rel", "ratio", "knee", "look", "amt", "adur", "sdur", "classic" };
 std::vector<std::array<float, std::size (bandFields)>> copiedBands;
+
+/** Static, dynamic, transient, sustain. */
+void drawModeIcon (juce::Graphics& g, juce::Rectangle<float> r, int mode, juce::Colour c)
+{
+    auto at = [&r] (float x, float y) { return juce::Point<float> (r.getX() + r.getWidth() * x, r.getBottom() - r.getHeight() * y); };
+    juce::Path p;
+    if (mode == 0) { p.startNewSubPath (at (0, 0)); p.cubicTo (at (0.4f, 0), at (0.32f, 1), at (0.5f, 1)); p.cubicTo (at (0.68f, 1), at (0.6f, 0), at (1, 0)); }
+    if (mode == 1)
+    {
+        p.startNewSubPath (at (0.5f, -0.1f)); p.lineTo (at (0.5f, 1.1f));
+        p.startNewSubPath (at (0.28f, 0.8f)); p.lineTo (at (0.5f, 1.1f)); p.lineTo (at (0.72f, 0.8f));
+        p.startNewSubPath (at (0.28f, 0.2f)); p.lineTo (at (0.5f, -0.1f)); p.lineTo (at (0.72f, 0.2f));
+    }
+    if (mode == 2) { p.startNewSubPath (at (0, 0)); p.lineTo (at (0.22f, 0)); p.lineTo (at (0.34f, 1.1f)); p.quadraticTo (at (0.42f, 0), at (0.72f, 0)); p.lineTo (at (1, 0)); }
+    if (mode == 3) { p.startNewSubPath (at (0, 0)); p.quadraticTo (at (0.08f, 0.9f), at (0.3f, 0.85f)); p.quadraticTo (at (0.7f, 0.75f), at (1, 0)); }
+    g.setColour (c);
+    g.strokePath (p, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
 
 /** The first four digits. */
 juce::String exactFrequency (double f) { return juce::String (f, f < 100.0 ? 2 : f < 1000.0 ? 1 : 0) + " Hz"; }
 
 float toDB (double mag) { return (float) (20.0 * std::log10 (juce::jmax (1.0e-6, mag))); }
+float toDB (std::complex<double> h) { return 10.0f * std::log10 ((float) juce::jmax (1.0e-12, h.real() * h.real() + h.imag() * h.imag())); }
 }
 
 EQDisplay::EQDisplay (StructQAudioProcessor& p)
@@ -323,7 +343,9 @@ EQDisplay::LabelPart EQDisplay::labelPartAt (juce::Point<float> pt) const
 // ---- the strip of filter shapes under the label (opens from its shape icon)
 static constexpr FilterType stripShapes[] = { FilterType::Bell, FilterType::LowShelf, FilterType::LowCut, FilterType::HighShelf,
                                               FilterType::HighCut, FilterType::Notch, FilterType::BandPass, FilterType::TiltShelf };
-static constexpr float stripCell = 22.0f;
+static constexpr int numShapes = (int) std::size (stripShapes), numModes = 4;
+static constexpr const char* modeNames[numModes] = { "Static", "Dynamic", "Transient", "Sustain" };
+static constexpr float stripCell = 26.0f, shapeRow = 20.0f, modeRow = 20.0f;
 
 bool EQDisplay::stripOpen() const { return stripBand >= 0 && bandValue (stripBand, "active") > 0.5f; }
 
@@ -331,22 +353,53 @@ juce::Rectangle<float> EQDisplay::stripBounds() const
 {
     const auto r = labelBounds (stripBand);
     const auto p = getPlotArea();
-    constexpr float w = stripCell * (float) std::size (stripShapes), h = 22.0f;
-    const bool below = r.getBottom() + h < p.getBottom() - 160.0f;      // clear of the band panel
-    return { juce::jmin (r.getX() + 3.0f, p.getRight() - w - 4.0f), below ? r.getBottom() - 2.0f : r.getY() + 2.0f - h, w, h };
+    constexpr float w = stripCell * 4.0f + 8.0f, h = shapeRow * 2.0f + modeRow * (float) numModes + 15.0f;
+    const bool right = r.getRight() + 4.0f + w < p.getRight() - 4.0f;
+    const float y = juce::jlimit (p.getY() + 4.0f, p.getBottom() - 164.0f - h, r.getY());      // clear of the band panel
+    return { right ? r.getRight() + 4.0f : r.getX() - 4.0f - w, y, w, h };
+}
+
+juce::Rectangle<float> EQDisplay::stripCellBounds (int i) const
+{
+    const auto r = stripBounds().reduced (4.0f);
+    if (i < numShapes) return { r.getX() + stripCell * (float) (i % 4), r.getY() + shapeRow * (float) (i / 4), stripCell, shapeRow };
+    return { r.getX(), r.getY() + shapeRow * 2.0f + 7.0f + modeRow * (float) (i - numShapes), r.getWidth(), modeRow };
 }
 
 int EQDisplay::stripCellAt (juce::Point<float> pos) const
 {
     if (! stripOpen()) return -1;
-    const auto r = stripBounds();
-    return r.contains (pos) ? juce::jlimit (0, (int) std::size (stripShapes) - 1, (int) ((pos.x - r.getX()) / stripCell)) : -1;
+    for (int i = 0; i < numShapes + numModes; ++i) if (stripCellBounds (i).contains (pos)) return i;
+    return -1;
+}
+
+int EQDisplay::modeOf (int b) const
+{
+    const auto bp = proc.getBandParams (b);
+    return bp.pl == Placement::Transient ? 2 : bp.pl == Placement::Sustain ? 3 : bp.dyn && typeHasGain (bp.type) ? 1 : 0;
+}
+
+void EQDisplay::setMode (int b, int mode)
+{
+    if (mode == modeOf (b) || (mode == 1 && ! typeHasGain (proc.getBandParams (b).type))) return;
+    setBandValueWithGesture (b, "dyn", mode == 1 ? 1.0f : 0.0f);
+    setBandValueWithGesture (b, "place", mode < 2 ? 0.0f : (float) (mode - 1));
+    setBandValueWithGesture (b, "classic", 0.0f);
 }
 
 void EQDisplay::chooseFromStrip (int cell)
 {
-    const int type = (int) stripShapes[cell];
     const auto chosen = sel;
+    if (cell >= numShapes)
+    {
+        const int mode = cell - numShapes;
+        for (int b = 0; b < kNumBands; ++b)
+            if ((b == stripBand || (chosen[(size_t) stripBand] && chosen[(size_t) b])) && bandValue (b, "active") > 0.5f)
+                setMode (b, mode);
+        stripBand = -1;
+        return;
+    }
+    const int type = (int) stripShapes[cell];
     for (int b = 0; b < kNumBands; ++b)      // a selected band takes the whole selection with it
         if ((b == stripBand || (chosen[(size_t) stripBand] && chosen[(size_t) b])) && bandValue (b, "active") > 0.5f
             && juce::roundToInt (bandValue (b, "type")) != type)
@@ -363,16 +416,26 @@ void EQDisplay::drawStrip (juce::Graphics& g)
     g.fillRoundedRectangle (r, 3.0f);
     g.setColour (juce::Colours::white.withAlpha (0.16f));
     g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
-    for (int i = 0; i < (int) std::size (stripShapes); ++i)
+    const int mode = modeOf (stripBand);
+    for (int i = 0; i < numShapes + numModes; ++i)
     {
-        const auto cell = r.withX (r.getX() + stripCell * (float) i).withWidth (stripCell);
-        if (i > 0)
+        const auto cell = stripCellBounds (i);
+        const bool on = i < numShapes ? stripShapes[i] == now : i - numShapes == mode;
+        if (on || i == stripHover)
         {
-            g.setColour (juce::Colours::white.withAlpha (0.08f));
-            g.fillRect (cell.getX() - 0.5f, cell.getY() + 1.0f, 1.0f, cell.getHeight() - 2.0f);
+            g.setColour (on ? accent.withAlpha (0.28f) : juce::Colours::white.withAlpha (0.09f));
+            g.fillRoundedRectangle (cell.reduced (1.0f), 3.0f);
         }
-        drawFilterShapeIcon (g, cell.withSizeKeepingCentre (12.0f, 8.0f), stripShapes[i], i == stripHover || stripShapes[i] == now ? accent : Colours::textDim, 1.3f);
+        const bool offered = i != numShapes + 1 || typeHasGain (now);       // Dynamic needs a gain
+        const auto ink = (on || i == stripHover ? juce::Colours::white : Colours::textDim).withMultipliedAlpha (offered ? 1.0f : 0.4f);
+        if (i < numShapes) { drawFilterShapeIcon (g, cell.withSizeKeepingCentre (13.0f, 8.0f), stripShapes[i], ink, 1.4f); continue; }
+        drawModeIcon (g, cell.withWidth (24.0f).withSizeKeepingCentre (13.0f, 9.0f), i - numShapes, ink);
+        g.setFont (uiFont (12.0f));
+        g.setColour (ink);
+        crispText (g, modeNames[i - numShapes], cell.withTrimmedLeft (26.0f), juce::Justification::centredLeft);
     }
+    g.setColour (juce::Colours::white.withAlpha (0.12f));
+    g.fillRect (r.getX() + 5.0f, r.getY() + 7.0f + shapeRow * 2.0f, r.getWidth() - 10.0f, 1.0f);
 }
 
 void EQDisplay::updateLabelBand (juce::Point<float> pos)
@@ -514,7 +577,7 @@ void EQDisplay::drawNodeLabel (juce::Graphics& g, int band)
 
 juce::Point<float> EQDisplay::getNodePosition (int band) const
 {
-    const auto bpm = proc.getBandParams (band);
+    const auto bpm = shownParams (band);
     const auto p = getPlotArea();
     const float x = xForFreq (bpm.freq);
     // a shelf is held in the middle of its slope
@@ -524,7 +587,7 @@ juce::Point<float> EQDisplay::getNodePosition (int band) const
 
 juce::Point<float> EQDisplay::rangeHandlePos (int b) const
 {
-    const auto bp = proc.getBandParams (b);
+    const auto bp = shownParams (b);
     const auto p = getPlotArea();
     const float y = juce::jlimit (p.getY(), p.getBottom(), yForDB ((bp.gain + bp.range) * gainScale() * (isShelf (bp.type) ? 0.5f : 1.0f)));
     return { getNodePosition (b).x, y };
@@ -639,6 +702,12 @@ int EQDisplay::createBand (const NewBand& n, bool dynamic)
     setBandValueWithGesture (free, "bypass", 0.0f);
     setBandValueWithGesture (free, "thr", -30.0f);
     setBandValueWithGesture (free, "range", dyn ? n.gain : -6.0f);
+    for (auto* name : { "auto", "below", "att", "rel", "ratio", "knee", "look", "amt", "adur", "sdur", "classic" })
+    {
+        const auto* p = proc.apvts.getParameter (ID::band (free, name));
+        const float v = p->convertFrom0to1 (p->getDefaultValue());
+        if (bandValue (free, name) != v) setBandValueWithGesture (free, name, v);
+    }
     setBandValueWithGesture (free, "active", 1.0f);
 
     cache[(size_t) free].valid = false;
@@ -725,21 +794,22 @@ void EQDisplay::showBandMenu (int band)
 {
     const auto bp = proc.getBandParams (band);
     const bool hasGain = typeHasGain (bp.type);
-    juce::PopupMenu m, shapes, slopes, placements, channels;
-    const auto names = filterTypeNames(), sn = slopeNames(), pn = placementNames(), cn = channelNames();
+    juce::PopupMenu m, shapes, slopes, modes, channels;
+    const auto names = filterTypeNames(), sn = slopeNames(), cn = channelNames();
+    const int mode = modeOf (band);
     for (int i = 0; i < names.size(); ++i) shapes.addItem (20 + i, names[i], true, (int) bp.type == i);
     for (int i = 0; i < sn.size(); ++i)    slopes.addItem (60 + i, sn[i], true, bp.slope == i);
-    for (int i = 0; i < pn.size(); ++i)    placements.addItem (10 + i, pn[i], true, (int) bp.pl == i);
+    for (int i = 0; i < numModes; ++i)     modes.addItem (10 + i, modeNames[i], i != 1 || hasGain, mode == i);
     for (int i = 0; i < cn.size(); ++i)    channels.addItem (40 + i, cn[i], true, (int) bp.ch == i);
 
     m.addItem (2, bp.bypass ? "Enable" : "Disable");
     m.addItem (5, "Invert Gain", hasGain);
-    m.addItem (3, bp.dyn ? "Clear Dynamics" : "Make Dynamic", hasGain);
+    m.addItem (3, mode == 1 ? "Clear Dynamics" : "Make Dynamic", hasGain);
     m.addSeparator();
     m.addSubMenu ("Shape", shapes);
     m.addSubMenu ("Slope", slopes);
     m.addSubMenu ("Stereo Placement", channels);
-    if (raw (ID::tsOn) > 0.5f) m.addSubMenu ("T/S Placement", placements);
+    m.addSubMenu ("Mode", modes);
     m.addSeparator();
     m.addItem (6, "Cut");
     m.addItem (7, "Copy");
@@ -750,7 +820,7 @@ void EQDisplay::showBandMenu (int band)
 
     juce::Component::SafePointer<EQDisplay> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(),
-        [safe, bp] (int r)
+        [safe, bp, mode] (int r)
         {
             if (safe == nullptr || r == 0) return;
             auto* d = safe.getComponent();
@@ -767,7 +837,7 @@ void EQDisplay::showBandMenu (int band)
                 const bool gain = typeHasGain (each.type);
                 if (r == 1 || r == 6) d->deleteBand (b);
                 else if (r == 2) d->setBandValueWithGesture (b, "bypass", bp.bypass ? 0.0f : 1.0f);
-                else if (r == 3 && gain) d->setBandValueWithGesture (b, "dyn", bp.dyn ? 0.0f : 1.0f);
+                else if (r == 3 && gain) d->setMode (b, mode == 1 ? 0 : 1);
                 else if (r == 5 && gain) d->setBandValueWithGesture (b, "gain", -each.gain);
                 else if (r == 9 && each.ch == ChannelRoute::Stereo)
                 {
@@ -779,7 +849,7 @@ void EQDisplay::showBandMenu (int band)
                     d->setBandValueWithGesture (free, "chan", (float) (int) ChannelRoute::Right);
                     d->setBandValueWithGesture (free, "active", 1.0f);
                 }
-                else if (r >= 10 && r <= 12) d->setBandValueWithGesture (b, "place", (float) (r - 10));
+                else if (r >= 10 && r < 10 + numModes) d->setMode (b, r - 10);
                 else if (r >= 20 && r < 20 + kNumTypes) d->setBandValueWithGesture (b, "type", (float) (r - 20));
                 else if (r >= 40 && r <= 44) d->setBandValueWithGesture (b, "chan", (float) (r - 40));
                 else if (r >= 60 && r < 60 + kNumSlopes) d->setBandValueWithGesture (b, "slope", (float) (r - 60));
@@ -1362,7 +1432,7 @@ void EQDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWhee
         {
             if (! typeHasGain (bp.type)) continue;
             if (gainKey) setBandValueWithGesture (b, "gain", juce::jlimit (-30.0f, 30.0f, bp.gain + dB));
-            if (rangeKey)
+            if (rangeKey && (bp.dyn || bp.pl == Placement::All))
             {
                 const float r = juce::jlimit (-30.0f, 30.0f, (bp.dyn ? bp.range : 0.0f) + (gainKey ? -dB : dB));
                 setBandValueWithGesture (b, "range", r);
@@ -1466,31 +1536,51 @@ void EQDisplay::updateCurveCache (int b, const BandParams& bp, float dyn)
 {
     auto& c = cache[(size_t) b];
     const float scale = gainScale();
-    if (c.valid && c.params == bp && std::abs (c.dyn - dyn) < 0.01f && c.scale == scale)
+    const bool same = c.valid && c.params == bp && c.scale == scale;
+    if (same && std::abs (c.dyn - dyn) < 0.01f)
         return;
 
-    const double fs = curveFs;
-    auto spec = toSpec (bp);
-    spec.gainDB *= scale;
-    const SectionSet ssStatic = FilterDesign::design (spec, fs);
-    spec.gainDB += dyn;
-    const bool dynamic = std::abs (dyn) > 0.001f;
-    const SectionSet ss = dynamic ? FilterDesign::design (spec, fs) : ssStatic;
+    const auto n = (size_t) curveCount;
+    const auto respond = [&] (double gainDB, std::vector<std::complex<double>>& h)
+    {
+        auto spec = toSpec (bp);
+        spec.gainDB = gainDB;
+        const SectionSet set = FilterDesign::design (spec, curveFs);
+        h.resize (n);
+        for (size_t i = 0; i < n; ++i) h[i] = set.response (ws[i]);
+    };
+    const auto inDB = [&] (const std::vector<std::complex<double>>& h, std::vector<float>& db)
+    {
+        db.resize (n);
+        for (size_t i = 0; i < n; ++i) db[i] = toDB (h[i]);
+    };
 
-    c.db.resize ((size_t) curveCount);
-    c.dbStatic.resize ((size_t) curveCount);
-    for (int i = 0; i < curveCount; ++i)
+    const double gain = bp.gain * scale, range = bp.range * scale;
+    if (! same)
     {
-        c.db[(size_t) i] = toDB (std::abs (ss.response (ws[(size_t) i])));
-        c.dbStatic[(size_t) i] = dynamic ? toDB (std::abs (ssStatic.response (ws[(size_t) i]))) : c.db[(size_t) i];
+        respond (gain, c.still);
+        inDB (c.still, c.dbStatic);
+        c.dbRange.clear();
+        if (bp.dyn && typeHasGain (bp.type) && ! bp.bypass)       // where the band can go to
+        {
+            respond (gain + range, c.far);
+            inDB (c.far, c.dbRange);
+        }
     }
-    c.dbRange.clear();
-    if (bp.dyn && typeHasGain (bp.type) && ! bp.bypass)       // where the band can go to
+
+    if (std::abs (dyn) <= 0.001f || c.dbRange.empty())
+        c.db = c.dbStatic;
+    else if (bp.classic)
     {
-        spec.gainDB = (bp.gain + bp.range) * scale;
-        const SectionSet far = FilterDesign::design (spec, fs);
-        c.dbRange.resize ((size_t) curveCount);
-        for (int i = 0; i < curveCount; ++i) c.dbRange[(size_t) i] = toDB (std::abs (far.response (ws[(size_t) i])));
+        std::vector<std::complex<double>> h;
+        respond (gain + dyn, h);
+        inDB (h, c.db);
+    }
+    else
+    {
+        const double share = dynamicShare (dyn, range);
+        c.db.resize (n);
+        for (size_t i = 0; i < n; ++i) c.db[i] = toDB (c.still[i] + share * (c.far[i] - c.still[i]));
     }
     c.params = bp;
     c.dyn = dyn;
@@ -1504,6 +1594,7 @@ void EQDisplay::rebuildBackground()
     if (bounds.isEmpty()) return;
     const float scaleF = bgPixels;
 
+    areaFade = lineFade = {};
     background = juce::Image (juce::Image::ARGB, juce::roundToInt ((float) bounds.getWidth() * scaleF),
                               juce::roundToInt ((float) bounds.getHeight() * scaleF), true);
     juce::Graphics g (background);
@@ -1590,33 +1681,88 @@ void EQDisplay::refresh (int frames, juce::uint64 settings)
     const juce::String rt = juce::String ((int) displayRange()) + " dB";
     if (rangeBtn.getButtonText() != rt) rangeBtn.setButtonText (rt);
 
-    const float glide = 1.0f - std::pow (0.7f, (float) frames);
+    const float step = 1.0f - std::pow (0.7f, (float) frames);
     for (int b = 0; b < kNumBands; ++b)
     {
         const float target = (b == hover || b == areaHover || (dragging && sel[(size_t) b])) ? 1.0f : 0.0f;
-        hoverAnim[(size_t) b] += (target - hoverAnim[(size_t) b]) * glide;
+        hoverAnim[(size_t) b] += (target - hoverAnim[(size_t) b]) * step;
     }
 
-    // nothing on the display moved: ten pictures a second are plenty
+    const auto motion = glide();
+    moved |= motion == Glide::Dynamics;
+
+    // nothing on the display moved: four pictures a second are plenty
     Fingerprint f;
     f.value = settings;
     f.add ((float) fs).add (cursor.x).add (cursor.y);
     for (int v : { (int) cursorInside, hover, (int) labelHover, (int) labelPressed, labelBand, areaHover, rangeHover, primary, (int) press, juce::ModifierKeys::currentModifiers.getRawFlags(), (int) dragging,
                    proc.soloBand.load(), (int) proc.isSidechainConnected(), entryBand, entryRow, stripBand, stripHover }) f.add ((float) v);
     for (int b = 0; b < kNumBands; ++b)
-        f.add (sel[(size_t) b] ? 1.0f : 0.0f).add (std::round (hoverAnim[(size_t) b] * 200.0f)).add (std::round (proc.getBandDynamicOffset (b) * 50.0f));
-    const bool changed = f.value != lastPicture;
+        f.add (sel[(size_t) b] ? 1.0f : 0.0f).add (std::round (hoverAnim[(size_t) b] * 200.0f));
+    const bool changed = f.value != lastPicture || motion == Glide::Settings;
     lastPicture = f.value;
-    if (changed || (! moved && ++stillFrames >= 6))
+    const double time = juce::Time::getMillisecondCounterHiRes();
+    if (! changed && ! moved && time - lastPictureTime < 245.0) return;
+    lastPictureTime = time;
+    if (changed || ! moved) { repaint(); return; }
+
+    Component::repaint();     // only the analyzer or the dynamics: the bands, nodes and labels stay as they are
+}
+
+BandParams EQDisplay::shownParams (int b) const
+{
+    const auto& s = shown[(size_t) b];
+    auto p = proc.getBandParams (b);
+    if (s.valid && ! dragging && ! valueMoving && rangeDragBand < 0)      // what is held follows the hand
     {
-        stillFrames = 0;
-        repaint();
+        p.freq = s.params.freq;
+        p.gain = s.params.gain;
+        p.q = s.params.q;
+        p.range = s.params.range;
     }
-    else if (moved)
+    return p;
+}
+
+/** Moves the picture on towards the settings and the dynamics as they are now. */
+EQDisplay::Glide EQDisplay::glide()
+{
+    const double time = juce::Time::getMillisecondCounterHiRes() * 0.001, dt = juce::jlimit (0.0, 0.1, time - lastGlide);
+    lastGlide = time;
+    const float near = 1.0f - (float) std::exp (-dt / 0.03), soft = 1.0f - (float) std::exp (-dt / 0.016);
+    const bool held = juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown();
+    auto result = Glide::None;
+    proc.advanceShown (dt);
+
+    for (int b = 0; b < kNumBands; ++b)
     {
-        stillFrames = 0;
-        Component::repaint();     // only the analyzer: what lies above it stays as it is
+        auto& s = shown[(size_t) b];
+        const auto p = proc.getBandParams (b);
+        if (! p.active) { s.valid = false; s.dyn = s.dynLead = 0.0f; continue; }
+
+        const auto was = s.params;
+        const bool jump = ! s.valid || held || was.type != p.type;
+        s.params = p;
+        s.valid = true;
+        if (! jump)
+        {
+            const auto move = [near] (float from, float to, float close) { return std::abs (to - from) < close ? to : from + (to - from) * near; };
+            s.params.freq = std::exp (move (std::log (was.freq), std::log (p.freq), 0.0005f));
+            s.params.q = std::exp (move (std::log (was.q), std::log (p.q), 0.002f));
+            s.params.gain = move (was.gain, p.gain, 0.01f);
+            s.params.range = move (was.range, p.range, 0.01f);
+            if (std::abs (s.params.freq - p.freq) < 0.001f * p.freq) s.params.freq = p.freq;
+            if (std::abs (s.params.q - p.q) < 0.003f * p.q) s.params.q = p.q;
+            if (s.params.freq != was.freq || s.params.q != was.q || s.params.gain != was.gain || s.params.range != was.range) result = Glide::Settings;
+        }
+
+        // two steps one after the other: no corners in the movement
+        const float target = p.dyn && typeHasGain (p.type) && ! p.bypass ? proc.getBandDynamicOffset (b) : 0.0f, before = s.dyn;
+        s.dynLead += (target - s.dynLead) * soft;
+        s.dyn += (s.dynLead - s.dyn) * soft;
+        if (std::abs (target - s.dyn) < 0.01f && std::abs (target - s.dynLead) < 0.01f) s.dyn = s.dynLead = target;
+        if (s.dyn != before && result == Glide::None) result = Glide::Dynamics;
     }
+    return result;
 }
 
 // ================================================================ drawing
@@ -1645,10 +1791,12 @@ static void straighten (std::vector<juce::Point<float>>& v, float tolerance)
     v.resize (kept);
 }
 
-void EQDisplay::drawSpectrum (juce::Graphics& g, juce::Rectangle<float> p, const SpectrumAnalyzer& ana,
-                              bool peak, juce::Colour area, juce::Colour line)
+/** Draws the area in one plain colour and gives back the line. */
+juce::Path EQDisplay::drawSpectrum (juce::Graphics& g, juce::Rectangle<float> p, const SpectrumAnalyzer& ana,
+                                    bool peak, juce::Colour area) const
 {
-    if (! ana.hasData()) return;
+    juce::Path path;
+    if (! ana.hasData()) return path;
 
     // every point shows the highest level around it, from 2 pixels before to half a pixel after;
     // a smooth curve runs through the points
@@ -1663,10 +1811,6 @@ void EQDisplay::drawSpectrum (juce::Graphics& g, juce::Rectangle<float> p, const
         y = juce::jlimit (p.getY(), p.getBottom() + 2.0f, p.getY() + p.getHeight() * specTop - ana.getLevel (f1, f1 * span, peak) * perDB);
         f1 *= ratio;
     }
-
-    // one plain colour: the area fades evenly from the top to the bottom of the window,
-    // and near the bottom everything fades out once more
-    const float h = p.getHeight(), top = p.getY() - 0.072f * h, bottom = p.getY() + 1.056f * h, fadeStart = p.getY() + 0.817f * h;
 
     // corner points of the line, and of the area: it ends where the line begins
     std::vector<juce::Point<float>> corners, edge;
@@ -1684,114 +1828,105 @@ void EQDisplay::drawSpectrum (juce::Graphics& g, juce::Rectangle<float> p, const
         edge.push_back ({ x, y2 + 0.25f * (std::hypot (1.0f, (y2 - y1) / step) + std::hypot (1.0f, (y3 - y2) / step)) });
     }
     straighten (corners, 0.05f);
-    straighten (edge, 0.1f);
+    straighten (edge, 0.4f);     // very faint and under the line
 
-    juce::Path path, low, fill;     // low: the line inside the fade
-    path.preallocateSpace (3 * (int) corners.size() + 12);
-    fill.preallocateSpace (3 * (int) edge.size() + 24);
-    juce::Path* current = nullptr;
-    for (size_t i = 1; i < corners.size(); ++i)
-    {
-        auto& part = juce::jmax (corners[i - 1].y, corners[i].y) > fadeStart ? low : path;
-        if (&part != current) { part.startNewSubPath (corners[i - 1]); current = &part; }
-        part.lineTo (corners[i]);
-    }
-
-    auto shade = [&] (juce::Colour colour, bool even)
-    {
-        juce::ColourGradient c (colour, 0, top, colour.withAlpha (0.0f), 0, bottom, false);
-        for (int i = 0; i < 4; ++i)
-        {
-            const float y = fadeStart + (bottom - fadeStart) * 0.25f * (float) i;
-            const float left = (bottom - y) / (bottom - top);
-            c.addColour (1.0f - left, colour.withMultipliedAlpha ((1.0f - 0.25f * (float) i) * (even ? 1.0f : left)));
-        }
-        return c;
-    };
+    path.preallocateSpace (3 * (int) corners.size());
+    path.startNewSubPath (corners[0]);
+    for (size_t k = 1; k < corners.size(); ++k) path.lineTo (corners[k]);
     if (! area.isTransparent())
     {
+        juce::Path fill;
+        fill.preallocateSpace (3 * (int) edge.size() + 24);
         fill.startNewSubPath (edge[0]);
-        for (size_t i = 1; i < edge.size(); ++i) fill.lineTo (edge[i]);
+        for (size_t k = 1; k < edge.size(); ++k) fill.lineTo (edge[k]);
         fill.lineTo (p.getRight() + step, p.getBottom() + 2.0f);
         fill.lineTo (p.getX(), p.getBottom() + 2.0f);
         fill.closeSubPath();
-        g.setGradientFill (shade (area, false));
+        g.setColour (area);
         g.fillPath (fill);
     }
-    g.setColour (line);
-    g.strokePath (path, juce::PathStrokeType (1.0f));
-    if (! low.isEmpty())
+    return path;
+}
+
+/** The background again, on top of the spectrum: it lets the areas fade evenly from the top to the bottom of the
+    window, and near the bottom areas and lines once more. Much lighter than fills with a gradient. */
+void EQDisplay::makeFades (juce::Rectangle<float> p)
+{
+    const float h = p.getHeight(), top = p.getY() - 0.072f * h, bottom = p.getY() + 1.056f * h, fadeStart = p.getY() + 0.817f * h;
+    const int w = background.getWidth(), rows = background.getHeight();
+    areaFade = juce::Image (juce::Image::ARGB, w, rows, false);
+    lineFade = juce::Image (juce::Image::ARGB, w, rows, false);
+    const juce::Image::BitmapData from (background, juce::Image::BitmapData::readOnly);
+    juce::Image::BitmapData areas (areaFade, juce::Image::BitmapData::writeOnly), lines (lineFade, juce::Image::BitmapData::writeOnly);
+    const auto cover = [&] (juce::Image::BitmapData& to, int row, float seen)       // seen: how much of the spectrum stays
     {
-        g.setGradientFill (shade (line, true));
-        g.strokePath (low, juce::PathStrokeType (1.0f));
+        const auto hide = (juce::uint32) juce::roundToInt (256.0f * (1.0f - juce::jlimit (0.0f, 1.0f, seen)));
+        const auto* a = from.getLinePointer (row);
+        auto* b = to.getLinePointer (row);
+        for (int i = 0; i < 4 * w; ++i) b[i] = (juce::uint8) ((a[i] * hide + 128) >> 8);
+    };
+    for (int row = 0; row < rows; ++row)
+    {
+        const float y = ((float) row + 0.5f) / bgPixels;
+        const float low = juce::jmin (1.0f, (bottom - y) / (bottom - fadeStart));
+        cover (lines, row, low);
+        cover (areas, row, low * (bottom - y) / (bottom - top));
     }
 }
 
-void EQDisplay::drawCurves (juce::Graphics& g, juce::Rectangle<float> p)
+std::vector<int> EQDisplay::drawingOrder() const
 {
-    const int count = curveCount;
-    if (count < 2) return;
-
-    std::vector<float> compT ((size_t) count, 0.0f), compS ((size_t) count, 0.0f);
-    bool anyTS = false, anyBand = false;
-    const float y0 = yForDB (0.0f), perDB = p.getHeight() * rangeHeight / displayRange();
-    const int solo = proc.soloBand.load();
-
-    juce::Graphics::ScopedSaveState save (g);
-    g.reduceClipRegion (p.toNearestInt());
-
-    auto makePath = [&] (const std::vector<float>& v)
-    {
-        juce::Path path;
-        path.preallocateSpace (3 * count + 12);
-        for (int i = 0; i < count; ++i)
-        {
-            const float y = juce::jlimit (p.getY() - 20.0f, p.getBottom() + 20.0f, y0 - v[(size_t) i] * perDB);
-            if (i == 0) path.startNewSubPath (xs[(size_t) i], y);
-            else path.lineTo (xs[(size_t) i], y);
-        }
-        return path;
-    };
-
     std::vector<int> order;
     for (int b = 0; b < kNumBands; ++b) if (! sel[(size_t) b]) order.push_back (b);
     for (int b = 0; b < kNumBands; ++b) if (sel[(size_t) b] && b != primary) order.push_back (b);
     if (primary >= 0) order.push_back (primary);
+    return order;
+}
 
-    for (int b : order)
+juce::Path EQDisplay::curvePath (const std::vector<float>& v, juce::Rectangle<float> p) const
+{
+    const float zero = yForDB (0.0f), perDB = p.getHeight() * rangeHeight / displayRange();
+    juce::Path path;
+    path.preallocateSpace (3 * curveCount + 12);
+    for (int i = 0; i < curveCount; ++i)
     {
-        auto bpm = proc.getBandParams (b);
-        if (raw (ID::tsOn) < 0.5f) bpm.pl = Placement::All;
-        if (! bpm.active) { cache[(size_t) b].valid = false; continue; }
-        anyBand = true;
+        const float y = juce::jlimit (p.getY() - 20.0f, p.getBottom() + 20.0f, zero - v[(size_t) i] * perDB);
+        if (i == 0) path.startNewSubPath (xs[(size_t) i], y);
+        else path.lineTo (xs[(size_t) i], y);
+    }
+    return path;
+}
 
-        const bool dynamic = bpm.dyn && typeHasGain (bpm.type) && ! bpm.bypass;
-        const float dynOff = dynamic ? proc.getBandDynamicOffset (b) : 0.0f;
-        updateCurveCache (b, bpm, dynOff);
+void EQDisplay::drawBands (juce::Graphics& g, juce::Rectangle<float> p)
+{
+    const int count = curveCount;
+    if (count < 2) return;
+
+    const float y0 = yForDB (0.0f), perDB = p.getHeight() * rangeHeight / displayRange();
+    const int solo = proc.soloBand.load();
+    juce::Graphics::ScopedSaveState save (g);
+    g.reduceClipRegion (p.toNearestInt());
+
+    for (int b : drawingOrder())
+    {
+        auto bpm = shownParams (b);
+        if (bpm.classic && raw (ID::tsOn) < 0.5f) bpm.pl = Placement::All;
         const auto& c = cache[(size_t) b];
-
-        if (! bpm.bypass)
-        {
-            for (int i = 0; i < count; ++i)
-            {
-                if (bpm.pl != Placement::Sustain)   compT[(size_t) i] += c.db[(size_t) i];
-                if (bpm.pl != Placement::Transient) compS[(size_t) i] += c.db[(size_t) i];
-            }
-            if (bpm.pl != Placement::All) anyTS = true;
-        }
+        if (! bpm.active || ! c.valid) continue;
+        const bool dynamic = bpm.dyn && typeHasGain (bpm.type) && ! bpm.bypass;
 
         const bool isSel = sel[(size_t) b];
         const float hv = hoverAnim[(size_t) b];
         const bool dimmed = solo >= 0 && solo != b;
         const auto col = bandColour (b);
         const float shade = bpm.bypass ? 0.35f : dimmed ? 0.4f : 1.0f;
-        const auto curve = makePath (c.dbStatic);
+        const auto curve = curvePath (c.dbStatic, p);
         const float x1 = xs[0], x2 = xs[(size_t) count - 1];
 
         if (dynamic && ! c.dbRange.empty())
         {
             // the room the band moves in, a little stronger towards the far end
-            const auto far = makePath (c.dbRange);
+            const auto far = curvePath (c.dbRange, p);
             juce::Path room (curve);
             for (int i = count - 1; i >= 0; --i)
                 room.lineTo (xs[(size_t) i], juce::jlimit (p.getY() - 20.0f, p.getBottom() + 20.0f, y0 - c.dbRange[(size_t) i] * perDB));
@@ -1824,11 +1959,39 @@ void EQDisplay::drawCurves (juce::Graphics& g, juce::Rectangle<float> p)
         g.setColour (col.withAlpha ((isSel ? 0.9f : 0.5f + 0.35f * hv) * shade));
         strokeStyled (g, curve, isSel ? 1.4f : 1.1f, bpm.pl);
     }
+}
+
+void EQDisplay::drawOverall (juce::Graphics& g, juce::Rectangle<float> p)
+{
+    const int count = curveCount;
+    if (count < 2) return;
+
+    std::vector<float> compT ((size_t) count, 0.0f), compS ((size_t) count, 0.0f);
+    bool anyTS = false, anyBand = false;
+    const float y0 = yForDB (0.0f);
+    for (int b = 0; b < kNumBands; ++b)
+    {
+        auto bpm = shownParams (b);
+        if (bpm.classic && raw (ID::tsOn) < 0.5f) bpm.pl = Placement::All;
+        const auto& c = cache[(size_t) b];
+        if (! bpm.active || ! c.valid) continue;
+        anyBand = true;
+        if (bpm.bypass) continue;
+        for (int i = 0; i < count; ++i)
+        {
+            if (bpm.pl != Placement::Sustain)   compT[(size_t) i] += c.db[(size_t) i];
+            if (bpm.pl != Placement::Transient) compS[(size_t) i] += c.db[(size_t) i];
+        }
+        if (bpm.pl != Placement::All) anyTS = true;
+    }
+
+    juce::Graphics::ScopedSaveState save (g);
+    g.reduceClipRegion (p.toNearestInt());
 
     total = compT;
     if (anyBand && countSelected() == 0 && areaHover < 0 && hover < 0)
     {
-        auto area = makePath (compT);
+        auto area = curvePath (compT, p);
         area.lineTo (xs[(size_t) count - 1], y0);
         area.lineTo (xs[0], y0);
         area.closeSubPath();
@@ -1845,7 +2008,7 @@ void EQDisplay::drawCurves (juce::Graphics& g, juce::Rectangle<float> p)
 
     auto drawComposite = [&] (const std::vector<float>& v, juce::Colour c, Placement style)
     {
-        const auto path = makePath (v);
+        const auto path = curvePath (v, p);
         g.setColour (c);
         strokeStyled (g, path, 2.4f, style);
     };
@@ -1867,8 +2030,8 @@ void EQDisplay::drawNodes (juce::Graphics& g)
 
     for (int b = 0; b < kNumBands; ++b)
     {
-        auto bpm = proc.getBandParams (b);
-        if (raw (ID::tsOn) < 0.5f) bpm.pl = Placement::All;
+        auto bpm = shownParams (b);
+        if (bpm.classic && raw (ID::tsOn) < 0.5f) bpm.pl = Placement::All;
         if (! bpm.active) continue;
 
         const auto pos = getNodePosition (b);
@@ -2039,7 +2202,6 @@ void EQDisplay::drawCursorInfo (juce::Graphics& g, juce::Rectangle<float> p)
 
 void EQDisplay::drawOverlay (juce::Graphics& g, juce::Rectangle<float> p)
 {
-    drawCurves (g, p);
     drawNodes (g);
 
     if (lassoActive && ! lassoRect.isEmpty())
@@ -2078,38 +2240,77 @@ void EQDisplay::paint (juce::Graphics& g)
     }
 
     const auto p = getPlotArea();
-    g.drawImage (background, getLocalBounds().toFloat());
+    const auto all = getLocalBounds().toFloat();
+    g.drawImage (background, all);
 
     const int mode = juce::roundToInt (raw (ID::anaMode));
     const bool hold = raw (ID::anaHold) > 0.5f;
     {
         juce::Graphics::ScopedSaveState save (g);
         g.reduceClipRegion (p.toNearestInt());
-        // Pre alone is stronger than Pre next to Post
         const auto white = juce::Colours::white;
-        if (mode == 1) drawSpectrum (g, p, preAna, false, white.withAlpha (0.125f), white.withAlpha (0.17f));
-        if (mode >= 3) drawSpectrum (g, p, preAna, false, white.withAlpha (0.07f), white.withAlpha (0.096f));
-        if (mode >= 2) drawSpectrum (g, p, postAna, false, white.withAlpha (0.07f), white.withAlpha (0.35f));
+        std::array<std::pair<juce::Path, juce::Colour>, 4> lines;
+        // Pre alone is stronger than Pre next to Post
+        if (mode == 1) lines[0] = { drawSpectrum (g, p, preAna, false, white.withAlpha (0.125f)), white.withAlpha (0.17f) };
+        if (mode >= 3) lines[0] = { drawSpectrum (g, p, preAna, false, white.withAlpha (0.07f)), white.withAlpha (0.096f) };
+        if (mode >= 2) lines[1] = { drawSpectrum (g, p, postAna, false, white.withAlpha (0.07f)), white.withAlpha (0.35f) };
         if (mode == 4 && proc.isSidechainConnected())
-            drawSpectrum (g, p, scAna, false, juce::Colour (0xffffa0a5).withAlpha (0.13f), juce::Colour (0xffff7676).withAlpha (0.6f));
+            lines[2] = { drawSpectrum (g, p, scAna, false, juce::Colour (0xffffa0a5).withAlpha (0.13f)), juce::Colour (0xffff7676).withAlpha (0.6f) };
         if (hold && mode != 0)
-            drawSpectrum (g, p, mode == 1 ? preAna : postAna, true, {}, juce::Colour (0xffffe08a).withAlpha (0.55f));
+            lines[3] = { drawSpectrum (g, p, mode == 1 ? preAna : postAna, true, {}), juce::Colour (0xffffe08a).withAlpha (0.55f) };
+        if (mode != 0)
+        {
+            if (areaFade.isNull()) makeFades (p);
+            g.setOpacity (1.0f);
+            g.drawImage (areaFade, all);
+            for (const auto& [path, colour] : lines)
+            {
+                g.setColour (colour);
+                g.strokePath (path, juce::PathStrokeType (1.0f));
+            }
+            g.setOpacity (1.0f);
+            g.drawImage (lineFade, all);
+        }
     }
 
-    // Everything above the analyzer is kept as a picture while nothing of it changes.
-    if (overlayChanged || std::exchange (overlayPixels, pixels) != pixels || std::exchange (overlayDesk, desk) != desk)
+    for (int b = 0; b < kNumBands; ++b)
     {
-        overlay = {};
+        const auto bp = shownParams (b);
+        if (bp.active) updateCurveCache (b, bp, shown[(size_t) b].dyn);
+        else cache[(size_t) b].valid = false;
+    }
+
+    // What does not move with the sound is kept as two pictures while nothing of it changes:
+    // the bands under the overall curve, nodes and labels above it. Without a dynamic band one picture holds all.
+    bool live = false;
+    for (int b = 0; b < kNumBands; ++b)
+    {
+        const auto bp = proc.getBandParams (b);
+        live = live || (bp.active && (bp.dyn || shown[(size_t) b].dyn != 0.0f));
+    }
+    const bool changed = std::exchange (overlayPixels, pixels) != pixels || std::exchange (overlayDesk, desk) != desk || overlayChanged;
+    overlayChanged = false;
+    if (changed)
+    {
+        bandLayer = overlay = {};
+        drawBands (g, p);
+        drawOverall (g, p);
         drawOverlay (g, p);
-        overlayChanged = false;
         return;
     }
-    if (overlay.isNull())
+    const auto keep = [&] (juce::Image& image, auto draw)
     {
-        overlay = juce::Image (juce::Image::ARGB, background.getWidth(), background.getHeight(), true);
-        juce::Graphics o (overlay);
+        if (! image.isNull()) return;
+        image = juce::Image (juce::Image::ARGB, background.getWidth(), background.getHeight(), true);
+        juce::Graphics o (image);
         o.addTransform (juce::AffineTransform::scale (pixels));
-        drawOverlay (o, p);
-    }
-    g.drawImage (overlay, getLocalBounds().toFloat());
+        draw (o);
+    };
+    if (std::exchange (layersLive, live) != live) bandLayer = overlay = {};
+    keep (bandLayer, [&] (juce::Graphics& o) { drawBands (o, p); if (! live) { drawOverall (o, p); drawOverlay (o, p); } });
+    g.drawImage (bandLayer, all);
+    if (! live) return;
+    keep (overlay, [&] (juce::Graphics& o) { drawOverlay (o, p); });
+    drawOverall (g, p);
+    g.drawImage (overlay, all);
 }

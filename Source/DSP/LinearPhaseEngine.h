@@ -18,6 +18,9 @@ struct LPSnapshot
     folded into a 2x2 stereo kernel matrix (LL, LR, RL, RR). Kernels are designed on a
     background thread (frequency sampling + window) and run by juce::dsp::Convolution,
     which cross-fades between kernel updates. Latency = kernelLength / 2.
+
+    A band with its own transient / sustain part has a convolution of its own: it gets that part of the signal
+    and adds what the band changes. Bands with the same part share one.
 */
 class LinearPhaseEngine : private juce::Thread
 {
@@ -34,7 +37,7 @@ public:
 
     /** Audio thread: n must be <= maxBlockSize given to prepare(). */
     void process (const float* tL, const float* tR, const float* sL, const float* sR,
-                  float* outL, float* outR, int n) noexcept;
+                  const juce::AudioBuffer<float>& masks, float* outL, float* outR, int n) noexcept;
 
 private:
     void run() override;
@@ -47,7 +50,7 @@ private:
 
     juce::SpinLock lock;
     LPSnapshot pending;
-    std::atomic<bool> dirty { false };
+    std::atomic<bool> dirty { false }, asleep { false };
 
     std::unique_ptr<juce::dsp::FFT> fft;
     std::vector<float> fftBuf, window;
@@ -64,5 +67,15 @@ private:
     bool kernelsCross[2] { false, false };
     std::atomic<bool> ready { false };
     juce::AudioBuffer<float> scratch;
+
+    struct Part
+    {
+        std::unique_ptr<juce::dsp::Convolution> conv[4];
+        juce::AudioBuffer<float> kernels[4];
+        bool built = false, kernelsUsed = false, kernelsRun = false, used = false, kernelsCross = false, cross = false;
+    };
+    std::array<Part, kNumBands> parts;      // [first band of the group], made when needed by the designer thread
+    std::vector<float> HP[4];
+    void makeKernel (juce::AudioBuffer<float>& target, int j, const std::vector<float>* with, const std::vector<float>* without);
 };
 } // namespace sq

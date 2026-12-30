@@ -1,5 +1,7 @@
 #include "PluginEditor.h"
-#include "PresetLibrary.h"
+#if JUCE_MAC
+ #include <objc/message.h>
+#endif
 
 using namespace sq;
 
@@ -34,39 +36,10 @@ StructQAudioProcessorEditor::StructQAudioProcessorEditor (StructQAudioProcessor&
     addMouseListener (this, true);     // hears the wheel over every control
     updateABButtons();
 
-    prevBtn.setButtonText (juce::String::fromUTF8 ("\xe2\x80\xb9"));
-    nextBtn.setButtonText (juce::String::fromUTF8 ("\xe2\x80\xba"));
-    prevBtn.setTooltip ("Previous preset");
-    nextBtn.setTooltip ("Next preset");
-    presetBtn.setTooltip ("Presets");
-    prevBtn.onClick = [this] { stepPreset (-1); };
-    nextBtn.onClick = [this] { stepPreset (1); };
-    presetBtn.onClick = [this] { showPresetMenu(); };
-    for (auto* b : { &prevBtn, &presetBtn, &nextBtn })
-        addAndMakeVisible (b);
-
-    tsBtn.setClickingTogglesState (true);
-    tsBtn.setTooltip ("Transient / Sustain split (extra mode). Off = normal EQ, no extra CPU");
-    addAndMakeVisible (tsBtn);
-    tsA = std::make_unique<ButtonAtt> (s, ID::tsOn, tsBtn);
-
     infoBtn.setTooltip ("About AM-Q");
     infoBtn.onClick = [this] { infoBox.toFront (false); infoBox.setVisible (true); };
     addAndMakeVisible (infoBtn);
 
-    setupKnob (sensSl, sensLb, "SENS", 50.0, 38);
-    setupKnob (smoothSl, smoothLb, "SMOOTH", 60.0, 46);
-    setupKnob (balSl, balLb, "BALANCE", 0.0, 60);
-    sensSl.setTooltip ("Transient / Sustain split sensitivity");
-    smoothSl.setTooltip ("Release time of the transient detector");
-    balSl.setTooltip ("Output balance between transient and sustain parts");
-    sensSl.setColour (juce::Slider::rotarySliderFillColourId, Colours::transient);
-    smoothSl.setColour (juce::Slider::rotarySliderFillColourId, Colours::sustain);
-    balSl.setColour (juce::Slider::rotarySliderFillColourId, Colours::transient);
-    balSl.getProperties().set (bipolar, true);
-    sensA   = std::make_unique<SliderAtt> (s, ID::tsSens, sensSl);
-    smoothA = std::make_unique<SliderAtt> (s, ID::tsSmooth, smoothSl);
-    balA    = std::make_unique<SliderAtt> (s, ID::tsBalance, balSl);
 
     // ---------------- footer
     consoleBtn.setTooltip ("Console saturation. Off: clean digital EQ");
@@ -142,7 +115,7 @@ StructQAudioProcessorEditor::StructQAudioProcessorEditor (StructQAudioProcessor&
 
     // The window is redrawn as one piece whenever the graph or a meter moves. Controls that did not change are kept as pictures.
     for (auto* c : getChildren())
-        if (c != &display && c != &meter && c != &vu)
+        if (c != &display && c != &meter && c != &vu && c != &panel)      // the panel keeps its own pictures
             c->setBufferedToImage (true);
 
     addChildComponent (infoBox);
@@ -158,23 +131,6 @@ StructQAudioProcessorEditor::~StructQAudioProcessorEditor()
     removeMouseListener (this);
     panel.setBand (-1);
     setLookAndFeel (nullptr);
-}
-
-void StructQAudioProcessorEditor::setupKnob (juce::Slider& s, juce::Label& l, const juce::String& text, double def, int textW)
-{
-    s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-    s.setTextBoxStyle (juce::Slider::TextBoxRight, false, textW, 16);
-    s.setRotaryParameters (juce::MathConstants<float>::pi * 1.222f, juce::MathConstants<float>::pi * 2.778f, true);
-    s.setMouseDragSensitivity (200);
-    s.setDoubleClickReturnValue (true, def);
-    s.onDragStart = [this] { proc.undoManager.beginMouseGesture(); };
-    addAndMakeVisible (s);
-    l.setText (text, juce::dontSendNotification);
-    l.setFont (uiFont (10.5f).withExtraKerningFactor (0.05f));
-    l.setBorderSize (juce::BorderSize<int> (0));
-    l.setJustificationType (juce::Justification::centredRight);
-    l.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (l);
 }
 
 void StructQAudioProcessorEditor::updateABButtons()
@@ -289,77 +245,6 @@ void StructQAudioProcessorEditor::InfoBox::paint (juce::Graphics& g)
     crispText (g, juce::String::fromUTF8 ("\xc2\xa9 2026 \xc3\x96nder Yi\xc4\x9fit T\xc3\xbcrk"), a.removeFromTop (28.0f), juce::Justification::centredLeft);
 }
 
-// ================================================================ presets
-void StructQAudioProcessorEditor::showPresetMenu()
-{
-    const auto& list = presetLibrary();
-    const auto current = proc.apvts.state.getProperty ("preset").toString();
-    juce::PopupMenu m;
-    if (list.empty())
-        m.addItem (-1, "No presets on this computer", false);
-    else
-    {
-        m.addSectionHeader (juce::String::fromUTF8 ("\xe2\x89\x88  uses a control AM-Q does not have"));
-        for (const char* product : { "Pro-Q 4", "Pro-Q 3" })
-        {
-            juce::PopupMenu all, folder;
-            juce::String folderName;
-            bool folderTicked = false, ticked = false;
-            auto close = [&] { if (folder.getNumItems() > 0) all.addSubMenu (folderName, folder, true, nullptr, folderTicked); folder = {}; folderTicked = false; };
-            for (int i = 0; i < (int) list.size(); ++i)
-            {
-                const auto& p = list[(size_t) i];
-                if (! p.id.startsWith (juce::String (product) + "/")) continue;
-                const auto path = p.id.fromFirstOccurrenceOf ("/", false, false);
-                const auto dir = path.containsChar ('/') ? path.upToLastOccurrenceOf ("/", false, false) : juce::String();
-                if (dir != folderName) { close(); folderName = dir; }
-                const bool on = p.id == current;
-                ticked = ticked || on;
-                const auto text = p.name() + (p.exact ? juce::String() : juce::String::fromUTF8 ("  \xe2\x89\x88"));
-                if (dir.isEmpty()) all.addItem (1 + i, text, true, on);
-                else { folder.addItem (1 + i, text, true, on); folderTicked = folderTicked || on; }
-            }
-            close();
-            if (all.getNumItems() > 0) m.addSubMenu (juce::String (product).getLastCharacters (1), all, true, nullptr, ticked);
-        }
-    }
-    juce::Component::SafePointer<StructQAudioProcessorEditor> safe (this);
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&presetBtn), [safe] (int r)
-    {
-        if (safe == nullptr || r <= 0) return;
-        safe->proc.undoManager.beginNewTransaction();
-        loadPreset (presetLibrary()[(size_t) r - 1], safe->proc.apvts);
-    });
-}
-
-void StructQAudioProcessorEditor::stepPreset (int delta)
-{
-    const auto& list = presetLibrary();
-    if (list.empty()) return;
-    const auto current = proc.apvts.state.getProperty ("preset").toString();
-    const int n = (int) list.size();
-    int i = delta > 0 ? -1 : n;
-    for (int k = 0; k < n; ++k) if (list[(size_t) k].id == current) i = k;
-    proc.undoManager.beginNewTransaction();
-    loadPreset (list[(size_t) ((i + delta + n) % n)], proc.apvts);
-}
-
-void StructQAudioProcessorEditor::updatePresetName()
-{
-    const auto id = proc.apvts.state.getProperty ("preset").toString();
-    if (id == presetShown) return;
-    presetShown = id;
-    auto name = id.isEmpty() ? juce::String ("Presets") : id.fromLastOccurrenceOf ("/", false, false);
-    const auto font = uiFont (12.2f).withExtraKerningFactor (0.03f);
-    const float room = (float) presetBtn.getWidth() - 12.0f;
-    if (juce::GlyphArrangement::getStringWidth (font, name) > room)
-    {
-        while (name.isNotEmpty() && juce::GlyphArrangement::getStringWidth (font, name + "...") > room) name = name.dropLastCharacters (1);
-        name = name.trimEnd() + "...";
-    }
-    presetBtn.setButtonText (name);
-}
-
 void StructQAudioProcessorEditor::selectConsole (int index)
 {
     auto set = [this] (const char* id, float v)
@@ -446,36 +331,15 @@ void StructQAudioProcessorEditor::resized()
     // ---------------- header
     vu.setBounds (130, 2, 212, headerH - 8);
     const int hy = 10, cx = W / 2;
-    const int tsX = W - 121;
-    int x = juce::jmin (cx - 85, tsX - 356 - 206);
+    int x = juce::jmin (cx - 85, W - 683);
     auto place = [&x] (juce::Component& c, int y, int w, int gap) { c.setBounds (x, y, w, 24); x += w + gap; };
     place (aBtn, hy, 27, 1);
     place (bBtn, hy, 27, 1);
     place (copyBtn, hy, 45, 8);
     place (undoBtn, hy, 45, 1);
     place (redoBtn, hy, 45, 1);
-    {
-        const int left = juce::jmax (350, aBtn.getX() - 262);     // up to the VU meters
-        prevBtn.setBounds (left, hy, 20, 24);
-        nextBtn.setBounds (aBtn.getX() - 28, hy, 20, 24);
-        presetBtn.setBounds (left + 21, hy, nextBtn.getX() - left - 22, 24);
-        presetShown = "?";
-    }
-    tsBtn.setBounds (tsX, hy, 78, 24);
     infoBtn.setBounds (W - 39, hy, 24, 24);
     infoBox.setBounds (getLocalBounds());
-
-    x = tsX - 356;
-    auto cell = [&x] (juce::Slider& sl, juce::Label& lb, int labelW, int textW)
-    {
-        lb.setBounds (x, 14, labelW, 16);
-        x += labelW + 2;
-        sl.setBounds (x, 7, 30 + textW, 30);
-        x += 30 + textW + 4;
-    };
-    cell (sensSl, sensLb, 30, 38);
-    cell (smoothSl, smoothLb, 46, 40);
-    cell (balSl, balLb, 52, 48);
 
     // ---------------- footer: console section from the left, output section from the right
     const int by = fy + 5;
@@ -519,12 +383,11 @@ void StructQAudioProcessorEditor::positionPanel (bool animate)
     if (! panel.isVisible()) { panel.setVisible (true); panelAlpha = 0.0f; panelX = -1.0f; panelY = -1.0f; }
 
     const auto area = display.getBounds();
-    const int w = juce::jmin (panel.getWidth(), area.getWidth() - 8);
-    const int mainW = juce::jmin (BandPanel::mainWidth, w);
+    constexpr int mainW = BandPanel::mainWidth;
     const int hgt = BandPanel::panelHeight;
     const auto node = display.getNodePosition (b) + display.getPosition().toFloat();
 
-    const float target = juce::jlimit ((float) area.getX() + 6.0f, (float) juce::jmax (area.getX() + 6, area.getRight() - w - 6),
+    const float target = juce::jlimit ((float) area.getX() + 6.0f, (float) juce::jmax (area.getX() + 6, area.getRight() - mainW - 6),
                                        node.x - (float) mainW * 0.5f);
     if (panelX < 0.0f || ! animate)
         panelX = target;
@@ -537,10 +400,25 @@ void StructQAudioProcessorEditor::positionPanel (bool animate)
     const float targetY = node.y > bottomY - 26.0f ? (float) area.getY() + 10.0f : bottomY;
     if (panelY < 0.0f || ! animate) panelY = targetY;
     else panelY += (targetY - panelY) * 0.3f;
-    panel.setBounds (juce::roundToInt (panelX), juce::roundToInt (panelY), w, hgt);
+    panel.setBounds (panel.placeAround (juce::roundToInt (panelX), juce::roundToInt (panelY), area));
 
     panelAlpha = juce::jmin (1.0f, panelAlpha + (animate ? 0.2f : 1.0f));
     panel.setAlpha (panelAlpha);
+}
+
+bool StructQAudioProcessorEditor::isCovered()
+{
+   #if JUCE_MAC
+    auto* peer = getPeer();
+    if (peer == nullptr) return false;
+    const auto view = (id) peer->getNativeHandle();
+    const auto window = reinterpret_cast<id (*) (id, SEL)> (objc_msgSend) (view, sel_registerName ("window"));
+    const bool visible = window == nil || (reinterpret_cast<unsigned long (*) (id, SEL)> (objc_msgSend) (window, sel_registerName ("occlusionState")) & 2) != 0;
+    seenVisible = seenVisible || (window != nil && visible);
+    return seenVisible && ! visible;        // a host where the window never counts as visible: always draw
+   #else
+    return false;
+   #endif
 }
 
 void StructQAudioProcessorEditor::onFrame()
@@ -562,6 +440,7 @@ void StructQAudioProcessorEditor::onFrame()
         proc.undoManager.refreshIdle (mouseHeld);
     }
     if (auto* peer = getPeer(); peer == nullptr || ! peer->isShowing()) return;   // a hidden window draws nothing
+    if (isCovered()) return;                                                      // nor one behind other windows
 
     // the whole look follows the console; saturation off = digital
     const bool on = proc.apvts.getRawParameterValue (ID::analogEq)->load() > 0.5f;
@@ -581,21 +460,13 @@ void StructQAudioProcessorEditor::onFrame()
         repaint();
     }
 
-    updatePresetName();
-
-    // T/S split controls only when the split is on
-    const bool ts = proc.apvts.getRawParameterValue (ID::tsOn)->load() > 0.5f;
-    for (auto* c : { (juce::Component*) &sensSl, (juce::Component*) &sensLb, (juce::Component*) &smoothSl,
-                     (juce::Component*) &smoothLb, (juce::Component*) &balSl, (juce::Component*) &balLb })
-        if (c->isVisible() != ts) c->setVisible (ts);
-
     display.refresh (frames, settings.value);
     vu.push (proc.takeDrivePeak (0), proc.takeDrivePeak (1));
     {
         const float l = juce::Decibels::gainToDecibels (proc.takeOutputPeak (0), -100.0f);
         meter.push (l, juce::Decibels::gainToDecibels (proc.takeOutputPeak (1), -100.0f), frames);
     }
-    if (panel.refreshFromParams()) positionPanel (false);
+    panel.refreshFromParams();
     for (int i = 0; i < frames; ++i) positionPanel (true);
     updateAnalyzerText();
 

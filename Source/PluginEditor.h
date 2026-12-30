@@ -21,16 +21,14 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override { proc.undoManager.wheelTouched(); }
 
 private:
+    bool isCovered();
+    bool seenVisible = false;
     void onFrame();
 
     void positionPanel (bool animate);
-    void setupKnob (juce::Slider&, juce::Label&, const juce::String& text, double defaultValue, int textW);
     void selectConsole (int index);   // 0 = off, 1.. = desk model
     void showAnalyzerMenu();
     void showConsoleMenu();
-    void showPresetMenu();
-    void stepPreset (int delta);
-    void updatePresetName();
     void updateABButtons();
 
     using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
@@ -47,9 +45,6 @@ private:
 
     // header
     juce::TextButton aBtn { "A" }, bBtn { "B" }, copyBtn { "Copy" }, undoBtn { "Undo" }, redoBtn { "Redo" };
-    juce::TextButton prevBtn, presetBtn, nextBtn;
-    juce::String presetShown { "?" };
-    juce::TextButton tsBtn { "T/S Split" };
     juce::TextButton infoBtn { "i" };
 
     /** What AM-Q is, its version and its maker. Covers the window while open: any click closes it. */
@@ -58,8 +53,6 @@ private:
         void paint (juce::Graphics&) override;
         void mouseDown (const juce::MouseEvent&) override { setVisible (false); }
     } infoBox;
-    juce::Slider sensSl, smoothSl, balSl;
-    juce::Label sensLb, smoothLb, balLb;
 
     // footer
     juce::TextButton consoleBtn;
@@ -69,10 +62,10 @@ private:
     juce::TextButton orderBtn, anaBtn { "Analyzer" }, autoBtn { "Auto Gain" }, invBtn;
     sq::ValueLabel scaleVal, outVal;
 
-    std::unique_ptr<SliderAtt> sensA, smoothA, balA, scaleA, driveA, trimA, mixA, outA;
+    std::unique_ptr<SliderAtt> scaleA, driveA, trimA, mixA, outA;
     std::unique_ptr<ComboAtt> modeA;
     std::unique_ptr<juce::ParameterAttachment> osA;
-    std::unique_ptr<ButtonAtt> autoA, invA, tsA, orderA;
+    std::unique_ptr<ButtonAtt> autoA, invA, orderA;
 
     static constexpr int headerH = 44, footerH = 34, meterW = 68;
     juce::String analyzerText;

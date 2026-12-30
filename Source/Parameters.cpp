@@ -1,4 +1,5 @@
 #include "Parameters.h"
+#include "DSP/TransientSplitter.h"
 
 namespace sq
 {
@@ -65,6 +66,41 @@ namespace
             })
             .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue(); });
     }
+
+    /** Ten equal steps from 1:1 to 100:1, straight lines between them on a log scale. */
+    juce::NormalisableRange<float> ratioRange()
+    {
+        static constexpr float r[] = { 1.0f, 1.1f, 1.25f, 1.5f, 2.0f, 2.75f, 4.0f, 6.0f, 8.0f, 10.0f, 100.0f };
+        return { 1.0f, 100.0f,
+            [] (float, float, float t)
+            {
+                const float x = juce::jlimit (0.0f, 10.0f, t * 10.0f);
+                const int i = juce::jmin (9, (int) x);
+                return r[i] * std::pow (r[i + 1] / r[i], x - (float) i);
+            },
+            [] (float, float, float v)
+            {
+                v = juce::jlimit (1.0f, 100.0f, v);
+                int i = 0;
+                while (i < 9 && v > r[i + 1]) ++i;
+                return ((float) i + std::log (v / r[i]) / std::log (r[i + 1] / r[i])) * 0.1f;
+            },
+            [] (float, float, float v) { return juce::jlimit (1.0f, 100.0f, v); } };
+    }
+
+    juce::AudioParameterFloatAttributes msAttr()
+    {
+        return juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction ([] (float v, int) { return juce::String (v, v < 9.95f ? 1 : 0) + " ms"; })
+            .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue(); });
+    }
+
+    juce::AudioParameterFloatAttributes percentAttr()
+    {
+        return juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v)) + " %"; })
+            .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue(); });
+    }
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -98,6 +134,24 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
         layout.add (std::make_unique<AudioParameterBool>   (ParameterID { ID::band (b, "sc"), 1 },     pre + "External Side-chain", false));
         layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "thr"), 1 },    pre + "Threshold", NormalisableRange<float> (-80.0f, 0.0f, 0.1f), -30.0f, dbAttr()));
         layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "range"), 1 },  pre + "Dynamic Range", NormalisableRange<float> (-30.0f, 30.0f, 0.01f), -6.0f, dbAttr()));
+
+        // the compressor behind "Dynamic", and what a Transient / Sustain band catches
+        layout.add (std::make_unique<AudioParameterBool>   (ParameterID { ID::band (b, "auto"), 2 },   pre + "Dynamics Auto", true));
+        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ID::band (b, "below"), 2 },  pre + "Dynamics Side", StringArray { "Above Threshold", "Below Threshold" }, 0));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "att"), 2 },    pre + "Attack", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 35.0f, percentAttr()));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "rel"), 2 },    pre + "Release", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 50.0f, percentAttr()));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "ratio"), 2 },  pre + "Ratio", ratioRange(), 100.0f, AudioParameterFloatAttributes()
+            .withStringFromValueFunction ([] (float v, int) { return v > 99.0f ? String::fromUTF8 ("\xe2\x88\x9e:1") : String (v, v < 9.95f ? 1 : 0) + ":1"; })
+            .withValueFromStringFunction ([] (const String& t) { return t.startsWithChar (juce::juce_wchar (0x221e)) ? 100.0f : t.getFloatValue(); })));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "knee"), 2 },   pre + "Knee", NormalisableRange<float> (0.0f, 48.0f, 0.1f), 12.0f, AudioParameterFloatAttributes()
+            .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " dB"; })));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "look"), 2 },   pre + "Lookahead", NormalisableRange<float> (0.0f, 20.0f, 0.1f), 0.0f, AudioParameterFloatAttributes()
+            .withStringFromValueFunction ([] (float v, int) { return String (v, v < 9.95f && v > 0.0f ? 1 : 0) + " ms"; })));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "amt"), 2 },    pre + "T/S Sensitivity", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 50.0f, percentAttr()));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "adur"), 2 },   pre + "Transient Duration", logRange (0.5f, 500.0f), 60.0f, msAttr()));
+        layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::band (b, "sdur"), 2 },   pre + "Sustain Duration", logRange (30.0f, 1000.0f), 300.0f, msAttr()));
+        // 1 = the band still works as it did before these controls were there
+        layout.add (std::make_unique<AudioParameterBool>   (ParameterID { ID::band (b, "classic"), 2 }, pre + "Classic", false, AudioParameterBoolAttributes().withAutomatable (false)));
     }
 
     layout.add (std::make_unique<AudioParameterFloat>  (ParameterID { ID::outGain, 1 }, "Output Gain", NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f, dbAttr()));

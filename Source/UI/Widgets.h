@@ -97,7 +97,7 @@ private:
     int shown[4] { -1, -1, -1, -1 };
 
     void paintLamps (juce::Graphics&, juce::Rectangle<float>, bool on);
-    juce::Image lampsOff, lampsOn, peakPicture;
+    juce::Image lampsOff, lampsOn, peakPicture, barFill;
     juce::String peakText;
     DeskStyle lampStyle = DeskStyle::Digital;
 };
@@ -120,6 +120,41 @@ private:
     DeskStyle dialStyle = DeskStyle::Digital;
 };
 
+/** Small bar with its value printed on it: drag to change, double-click to reset. */
+class BarSlider : public juce::Slider
+{
+public:
+    BarSlider();
+    void paint (juce::Graphics&) override;
+};
+
+/** Threshold on a lane that shows the level the band hears. */
+class ThresholdSlider : public juce::Slider
+{
+public:
+    ThresholdSlider();
+    void setFill() { fill = true; }        // the lane is filled up to the key
+    void setLevel (float dB) { dB = std::round (dB * 2.0f) * 0.5f; if (dB != level) { level = dB; repaint(); } }
+    void paint (juce::Graphics&) override;
+
+private:
+    float level = -100.0f;
+    bool fill = false;
+};
+
+/** Upright tab on the side of the panel that opens and closes a drawer. */
+class SideTab : public juce::Button
+{
+public:
+    explicit SideTab (const juce::String& name) : juce::Button (name) {}
+    void setSide (bool isOnLeft) { left = isOnLeft; repaint(); }
+    void set (bool isOpen, bool isInUse) { if (open != isOpen || inUse != isInUse) { open = isOpen; inUse = isInUse; repaint(); } }
+    void paintButton (juce::Graphics&, bool highlighted, bool down) override;
+
+private:
+    bool open = false, inUse = false, left = false;
+};
+
 /** Segmented selector. */
 class SegmentedControl : public juce::Component, public juce::SettableTooltipClient
 {
@@ -129,6 +164,7 @@ public:
     void setSelected (int index, bool notify);
     int getSelected() const noexcept { return selected; }
     std::function<void (int)> onChange;
+    void setVertical() { vertical = true; }
     void setWeights (juce::Array<float> w) { weights = std::move (w); repaint(); }
 
     void paint (juce::Graphics&) override;
@@ -143,5 +179,6 @@ private:
     juce::Array<float> weights;
     juce::Array<juce::Colour> colours;
     int selected = 0, hover = -1;
+    bool vertical = false;
 };
 } // namespace sq

@@ -146,9 +146,9 @@ for k in vst3 au; do
   pkgbuild --analyze --root "$W/$k" "$W/$k.plist" >/dev/null
   plutil -replace 0.BundleIsRelocatable -bool NO "$W/$k.plist"
 done
-pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amq.vst3 --version 1.0.3 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
-pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amq.au --version 1.0.3 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
-productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AM-Q 1.0.3 macOS Installer.pkg" || fail "productbuild"
+pkgbuild --root "$W/vst3" --component-plist "$W/vst3.plist" --identifier com.nkaudio.amq.vst3 --version 1.1.0 --install-location "/Library/Audio/Plug-Ins/VST3" "$W/vst3.pkg" || fail "pkg vst3"
+pkgbuild --root "$W/au" --component-plist "$W/au.plist" --identifier com.nkaudio.amq.au --version 1.1.0 --install-location "/Library/Audio/Plug-Ins/Components" "$W/au.pkg" || fail "pkg au"
+productbuild --package "$W/vst3.pkg" --package "$W/au.pkg" "$INST/AM-Q 1.1.0 macOS Installer.pkg" || fail "productbuild"
 rm -rf "$W"
 fi
 

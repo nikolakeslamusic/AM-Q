@@ -13,9 +13,11 @@ bool approxEqual (const LPSnapshot& a, const LPSnapshot& b) noexcept
         const auto& y = b.bands[i];
         if (x.engaged != y.engaged) return false;
         if (! x.engaged) continue;
+        if (x.own != y.own || (x.own && (x.sens != y.sens || x.dur != y.dur))) return false;
         if (x.ch != y.ch || x.pl != y.pl || x.spec.type != y.spec.type || x.spec.slopeIndex != y.spec.slopeIndex) return false;
         if (std::abs (x.spec.freq - y.spec.freq) > y.spec.freq * 0.002) return false;
         if (std::abs (x.spec.gainDB - y.spec.gainDB) > 0.05) return false;
+        if (std::abs (x.change - y.change) > 0.05 || std::abs (x.range - y.range) > 0.05) return false;
         if (std::abs (x.spec.q - y.spec.q) > y.spec.q * 0.005) return false;
     }
     return true;
@@ -46,6 +48,17 @@ StructQAudioProcessor::StructQAudioProcessor()
         p.thr    = apvts.getRawParameterValue (ID::band (b, "thr"));
         p.range  = apvts.getRawParameterValue (ID::band (b, "range"));
         p.sc     = apvts.getRawParameterValue (ID::band (b, "sc"));
+        p.autoDyn = apvts.getRawParameterValue (ID::band (b, "auto"));
+        p.below  = apvts.getRawParameterValue (ID::band (b, "below"));
+        p.att    = apvts.getRawParameterValue (ID::band (b, "att"));
+        p.rel    = apvts.getRawParameterValue (ID::band (b, "rel"));
+        p.ratio  = apvts.getRawParameterValue (ID::band (b, "ratio"));
+        p.knee   = apvts.getRawParameterValue (ID::band (b, "knee"));
+        p.look   = apvts.getRawParameterValue (ID::band (b, "look"));
+        p.amt    = apvts.getRawParameterValue (ID::band (b, "amt"));
+        p.adur   = apvts.getRawParameterValue (ID::band (b, "adur"));
+        p.sdur   = apvts.getRawParameterValue (ID::band (b, "sdur"));
+        p.classic = apvts.getRawParameterValue (ID::band (b, "classic"));
     }
 
     pOut    = apvts.getRawParameterValue (ID::outGain);
@@ -85,6 +98,16 @@ BandParams StructQAudioProcessor::getBandParams (int b) const noexcept
     r.thr    = p.thr->load();
     r.range  = p.range->load();
     r.sc     = p.sc->load() > 0.5f;
+    r.autoDyn = p.autoDyn->load() > 0.5f;
+    r.below  = p.below->load() > 0.5f;
+    r.att    = p.att->load();
+    r.rel    = p.rel->load();
+    r.ratio  = p.ratio->load();
+    r.knee   = p.knee->load();
+    r.look   = p.look->load();
+    r.sens   = p.amt->load();
+    r.dur    = (r.pl == Placement::Sustain ? p.sdur : p.adur)->load();
+    r.classic = p.classic->load() > 0.5f;
     return r;
 }
 
@@ -94,6 +117,14 @@ void StructQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
     chunkCap = juce::jlimit (64, 8192, samplesPerBlock > 0 ? samplesPerBlock : 512);
 
     work.setSize (10, chunkCap, false, true, false);
+    onset.setSize (1, chunkCap, false, true, false);
+    masks.setSize (kNumBands, chunkCap, false, true, false);
+    lookMax = juce::roundToInt (fs * 0.02);
+    history.setSize (4, lookMax + chunkCap, false, true, false);
+    lookOn = needsLookahead();
+    lookMix = lookOn ? 1.0f : 0.0f;
+    historyLen = historyFill = 0;
+    for (auto& m : hitMasks) m.reset();
     splitter.prepare (fs);
     drive.prepare (fs, chunkCap);
     satFirst = pSatOrder->load() < 0.5f;
@@ -112,6 +143,7 @@ void StructQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
     {
         lastParams[(size_t) b] = getBandParams (b);
         lastParams[(size_t) b].gain *= pGainScale->load() / 100.0f;
+        bands[(size_t) b].setTarget (lastParams[(size_t) b]);
     }
     updateAutoGain();
 
@@ -119,7 +151,7 @@ void StructQAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
     snapshotValid = false;
     drive.setParameters ((DriveModel) juce::jlimit (0, 2, juce::roundToInt (pDriveType->load())), pAnalogEq->load() > 0.5f,
                          pDriveAmt->load(), pDriveTrim->load(), pDriveMix->load() / 100.0f, juce::roundToInt (pSatQuality->load()));
-    reportedLatency = (lastMode == 1 ? lpEngine.getLatencySamples() : 0) + drive.getLatencySamples();
+    reportedLatency = (lastMode == 1 ? lpEngine.getLatencySamples() : 0) + drive.getLatencySamples() + (lookOn ? lookMax : 0);
     setLatencySamples (reportedLatency);
 }
 
@@ -200,6 +232,7 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
     if (numIn == 0 || n == 0)
         return;
+    hostBlock.store (n, std::memory_order_relaxed);
 
     // ---- phase mode ----
     const int mode = juce::roundToInt (pMode->load());
@@ -212,14 +245,17 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
 
     // ---- band parameters ----
-    bool changed = false;
+    bool changed = false, look = false;
+    // The one split for the whole plugin (its switch, sensitivity, smoothing and balance are not shown any more)
+    // is there for bands of older sessions; new bands have a split of their own.
     const bool tsOn = pTsOn->load() > 0.5f;
     if (tsOn != tsWasOn) { splitter.reset(); tsWasOn = tsOn; }
     const float gainScale = pGainScale->load() / 100.0f;
     for (int b = 0; b < kNumBands; ++b)
     {
+        if (! lastParams[(size_t) b].active && bp[(size_t) b].active->load() <= 0.5f) continue;     // still off
         auto p = getBandParams (b);
-        if (! tsOn) p.pl = Placement::All;   // T/S split off: every band sees the whole signal
+        if (! tsOn && p.classic) p.pl = Placement::All;
         p.gain *= gainScale;
         p.range *= gainScale;
         if (p != lastParams[(size_t) b])
@@ -228,6 +264,7 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
             changed = true;
         }
         bands[(size_t) b].setTarget (p);
+        look = look || (p.active && ! p.bypass && p.usesLookahead());
     }
     if (changed)
         updateAutoGain();
@@ -242,7 +279,8 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     drive.setParameters (model, pAnalogEq->load() > 0.5f && wantFirst == satFirst,
                          pDriveAmt->load(), pDriveTrim->load(), pDriveMix->load() / 100.0f, juce::roundToInt (pSatQuality->load()));
 
-    const int latency = (mode == 1 ? lpEngine.getLatencySamples() : 0) + drive.getLatencySamples();
+    lookOn = look;
+    const int latency = (mode == 1 ? lpEngine.getLatencySamples() : 0) + drive.getLatencySamples() + (lookOn ? lookMax : 0);
     if (latency != reportedLatency) { reportedLatency = latency; setLatencySamples (latency); }
 
     const float bal = tsOn ? juce::jlimit (-1.0f, 1.0f, pBal->load() / 100.0f) : 0.0f;
@@ -298,12 +336,35 @@ void StructQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
 }
 
+void StructQAudioProcessor::advanceShown (double seconds) noexcept
+{
+    const auto end = (double) trailEnd.load (std::memory_order_acquire) - 129.0;       // the last full step
+    const double block = hostBlock.load (std::memory_order_relaxed);
+    const double rate = getDisplaySampleRate(), off = end - 0.75 * block - 256.0 - shownSample;
+    // it keeps its own even pace and is led only softly; without new sound it runs up to the last step
+    if (std::abs (off) > 0.3 * rate) shownSample = end;
+    else shownSample += seconds * rate + off * juce::jmin (1.0, seconds / 0.25);
+    shownSample = juce::jlimit (juce::jmax (0.0, end - 250.0 * 128.0), juce::jmax (0.0, end), shownSample);
+}
+
 void StructQAudioProcessor::resetDSP()
 {
     for (auto& b : bands) b.reset();
     lpEngine.reset();
     splitter.reset();
+    for (auto& m : hitMasks) m.reset();
+    history.clear();
     drive.reset();
+}
+
+bool StructQAudioProcessor::needsLookahead() const noexcept
+{
+    for (int b = 0; b < kNumBands; ++b)
+    {
+        const auto p = getBandParams (b);
+        if (p.active && ! p.bypass && p.usesLookahead()) return true;
+    }
+    return false;
 }
 
 void StructQAudioProcessor::reset()
@@ -318,7 +379,6 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
     float* tR = work.getWritePointer (1);
     float* sL = work.getWritePointer (2);
     float* sR = work.getWritePointer (3);
-    float* scr = work.getWritePointer (5);
 
     // pre-EQ analyzer
     preFifo.push (L, R, n);
@@ -326,11 +386,49 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
 
     if (satFirst) drive.process (L, R, n);   // console saturation in front of the EQ (off = digital)
 
-    // T/S split (transient + sustain == input); off = whole signal in one stream
+    // lookahead: the signal waits 20 ms, the detectors hear it earlier
+    // (nothing to do while no band uses it; it starts from silence and fades in once the 20 ms are there)
+    if (! lookOn && lookMix <= 0.0f) historyFill = 0;
+    else for (int c = 0; c < 4; ++c)
+    {
+        if (c == 0 && historyFill == 0) { history.clear(); historyLen = n; }
+        const float* in[] = { L, R, scL, scR };
+        float* h = history.getWritePointer (c);
+        std::memmove (h, h + historyLen, sizeof (float) * (size_t) lookMax);
+        if (in[c] != nullptr) juce::FloatVectorOperations::copy (h + lookMax, in[c], n);
+        else                  juce::FloatVectorOperations::clear (h + lookMax, n);
+    }
+    historyLen = n;
+    if (lookOn || lookMix > 0.0f)
+    {
+        const float* dL = history.getReadPointer (0);
+        const float* dR = history.getReadPointer (1);
+        const float inc = lookOn && historyFill < lookMax ? 0.0f : (lookOn ? 1.0f : -1.0f) / (float) (0.01 * fs);
+        historyFill = juce::jmin (lookMax, historyFill + n);
+        for (int i = 0; i < n; ++i)
+        {
+            lookMix = juce::jlimit (0.0f, 1.0f, lookMix + inc);
+            L[i] = lookMix >= 1.0f ? dL[i] : L[i] + lookMix * (dL[i] - L[i]);
+            R[i] = lookMix >= 1.0f ? dR[i] : R[i] + lookMix * (dR[i] - R[i]);
+        }
+    }
+
+    // where the hits are, and the part each T/S band takes
+    if (tsWasOn) splitter.detect (L, R, onset.getWritePointer (0), n);
+    for (int b = 0; b < kNumBands; ++b)
+    {
+        const auto& p = lastParams[(size_t) b];
+        auto& m = hitMasks[(size_t) b];
+        if (! (p.active && ! p.bypass && p.ownSplit())) { if (hadMask[(size_t) b]) m.reset(); hadMask[(size_t) b] = false; continue; }
+        hadMask[(size_t) b] = true;
+        m.setParameters (fs, p.pl == Placement::Sustain, p.sens * 0.01f, p.dur, typeHasGain (p.type) ? p.gain : -24.0f);
+        m.process (L, R, masks.getWritePointer (b), n);
+    }
+
+    // the split of older sessions (transient + sustain == input); off = whole signal in one stream
     if (tsWasOn)
     {
-        splitter.process (L, R, tL, tR, sL, sR, n);
-        tsActivity.store (splitter.getMask(), std::memory_order_relaxed);
+        splitter.process (L, R, onset.getReadPointer (0), tL, tR, sL, sR, n);
     }
     else
     {
@@ -338,7 +436,6 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
         juce::FloatVectorOperations::copy (tR, R, n);
         juce::FloatVectorOperations::clear (sL, n);
         juce::FloatVectorOperations::clear (sR, n);
-        tsActivity.store (0.0f, std::memory_order_relaxed);
     }
 
     // T/S balance
@@ -362,13 +459,33 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
             juce::FloatVectorOperations::copy (work.getWritePointer (6 + c), work.getReadPointer (c), n);
 
     constexpr int kSub = 32;
+    auto end = trailEnd.load (std::memory_order_relaxed);
     for (int off = 0; off < n; off += kSub)
     {
         const int len = juce::jmin (kSub, n - off);
-        for (auto& b : bands)
-            b.process (tL + off, tR + off, sL + off, sR + off, len, ! linear, tsWasOn,
-                       scL != nullptr ? scL + off : nullptr, scR != nullptr ? scR + off : nullptr);
+        for (int k = 0; k < kNumBands; ++k)
+        {
+            const auto& p = lastParams[(size_t) k];
+            if (off > 0 && (! p.active || p.bypass)) continue;      // off: told once
+            const bool early = lookOn && p.usesLookahead();
+            const int shift = off + (early ? juce::jlimit (0, lookMax, juce::roundToInt (p.look * 0.001 * fs)) : 0);
+            const auto past = [&] (int c) { return history.getReadPointer (c) + shift; };
+            const float* sideL = scL == nullptr ? nullptr : lookOn ? past (2) : scL + off;
+            const float* sideR = scR == nullptr ? nullptr : lookOn ? past (3) : scR + off;
+            bands[(size_t) k].process (tL + off, tR + off, sL + off, sR + off, len, ! linear, tsWasOn, sideL, sideR,
+                                       hadMask[(size_t) k] ? masks.getReadPointer (k) + off : nullptr,
+                                       early ? past (0) : nullptr, early ? past (1) : nullptr);
+        }
+        auto& step = trail[trailSlot ((double) end)];
+        const bool full = (end + len) / 128 != end / 128;
+        end += len;
+        for (size_t k = 0; full && k < (size_t) kNumBands; ++k)
+        {
+            step[k].gain.store (bands[k].getDynamicGainOffset(), std::memory_order_relaxed);
+            step[k].level.store (bands[k].getLevel(), std::memory_order_relaxed);
+        }
     }
+    trailEnd.store (end, std::memory_order_release);
 
     if (! linear)
     {
@@ -384,16 +501,28 @@ void StructQAudioProcessor::processChunk (float* L, float* R, const float* scL, 
         for (int b = 0; b < kNumBands; ++b)
             snap.bands[(size_t) b] = bands[(size_t) b].getLPSpec();
 
+        const bool offline = isNonRealtime();
         if (! snapshotValid || ! approxEqual (snap, lastSnapshot))
         {
+            settling = juce::roundToInt (0.15 * fs);
+            const bool first = ! snapshotValid;
             if (lpEngine.submit (snap))
             {
                 lastSnapshot = snap;
                 snapshotValid = true;
+                if (offline && first) juce::Thread::sleep (40);
             }
         }
 
-        lpEngine.process (tL, tR, sL, sR, L, R, n);
+        lpEngine.process (tL, tR, sL, sR, masks, L, R, n);
+
+        // A bounce runs faster than the filters are worked out: while they move it waits, so that it sounds like playback
+        if (settling > 0)
+        {
+            settling -= n;
+            offlineWait += offline ? 1000.0 * n / fs : 0.0;
+            if (const int ms = (int) offlineWait; ms > 0) { juce::Thread::sleep (ms); offlineWait -= ms; }
+        }
     }
 
     if (soloOn)
@@ -454,11 +583,13 @@ void StructQAudioProcessor::processSolo (float* L, float* R, int n) noexcept
     const float* tR = work.getReadPointer (7);
     const float* sL = work.getReadPointer (8);
     const float* sR = work.getReadPointer (9);
+    const float* mask = p.ownSplit() ? masks.getReadPointer (b) : nullptr;
 
     for (int i = 0; i < n; ++i)
     {
         double l, r;
-        switch (p.pl)
+        if (mask != nullptr) { l = (tL[i] + sL[i]) * mask[i]; r = (tR[i] + sR[i]) * mask[i]; }
+        else switch (p.pl)
         {
             case Placement::Transient: l = tL[i]; r = tR[i]; break;
             case Placement::Sustain:   l = sL[i]; r = sR[i]; break;
@@ -493,6 +624,44 @@ void StructQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         copyXmlToBinary (*xml, destData);
 }
 
+/** Sessions from before the band compressor and the T/S settings of each band: the bands keep their sound,
+    and their new controls start where they come closest to it. */
+static void keepOldBands (juce::ValueTree& tree)
+{
+    if (tree.getChildWithProperty ("id", ID::band (0, "classic")).isValid()) return;
+    const auto value = [&tree] (const juce::String& id, double missing)
+    {
+        const auto c = tree.getChildWithProperty ("id", id);
+        return c.isValid() ? (double) c.getProperty ("value", missing) : missing;
+    };
+    const auto put = [&tree] (const juce::String& id, double v)
+    {
+        auto c = tree.getChildWithProperty ("id", id);
+        if (! c.isValid()) { c = juce::ValueTree ("PARAM"); c.setProperty ("id", id, nullptr); tree.appendChild (c, nullptr); }
+        c.setProperty ("value", v, nullptr);
+    };
+    const bool split = value (ID::tsOn, 0) > 0.5;
+    const double sens = value (ID::tsSens, 50), smooth = value (ID::tsSmooth, 60);
+    for (int b = 0; b < kNumBands; ++b)
+    {
+        const auto id = [b] (const char* name) { return ID::band (b, name); };
+        if (! split) put (id ("place"), 0);
+        const int place = juce::roundToInt (value (id ("place"), 0));
+        const bool dyn = value (id ("dyn"), 0) > 0.5;
+        put (id ("classic"), value (id ("active"), 0) > 0.5 && (dyn || place != 0) ? 1 : 0);
+        put (id ("auto"), dyn ? 0 : 1);
+        put (id ("below"), 0);
+        put (id ("att"), dyn ? 30 : 35);
+        put (id ("rel"), dyn ? 0 : 50);
+        put (id ("ratio"), dyn ? 1.0 / (1.0 - juce::jlimit (0.0, 0.99, std::abs (value (id ("range"), -6)) / 12.0)) : 100);
+        put (id ("knee"), dyn ? 0 : 12);
+        put (id ("look"), 0);
+        put (id ("amt"), place == 2 ? 100.0 - sens : place == 1 ? sens : 50);
+        put (id ("adur"), place == 1 ? smooth : 60);
+        put (id ("sdur"), place == 2 ? 1000 : 300);
+    }
+}
+
 void StructQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
@@ -525,6 +694,7 @@ void StructQAudioProcessor::setStateInformation (const void* data, int sizeInByt
                 t.setProperty ("value", 1.0, nullptr);
                 tree.appendChild (t, nullptr);
             }
+            keepOldBands (tree);
             apvts.replaceState (tree);
             undoManager.clearUndoHistory();
         }
